@@ -22,7 +22,7 @@ mkdir -p "$J"
 S="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
 "$S" --strip-unneeded -o "$J/libmain.so" "$BD/libmain.so"
 "$S" --strip-unneeded -o "$J/libSDL3.so" "$(find "$BD" -name libSDL3.so | head -1)"
-if [ "$GAME_ID" = "ds" ]; then   # FSR 4 Lite (gfx/hp_fsr4.c dlopen()s it)
+if [ "$GAME_ID" = "ds" ] && [ "$WD_PUBLIC" != 1 ] && [ -f "$ROOT/third_party/fsr4lite/fsr412_lite.c" ]; then   # FSR 4 Lite (gfx/hp_fsr4.c dlopen()s it)
   "$NINJA" -C "$BD" -j"${JOBS:-14}" mlr_fsr4lite
   "$S" --strip-unneeded -o "$J/libmlr_fsr4lite.so" "$BD/libmlr_fsr4lite.so"
 fi

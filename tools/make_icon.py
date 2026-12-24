@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Take the launcher icon from your own copy of the game (the 256x256 picture inside ds.exe).
-The picture is game art: keep it, and APKs built with it, on your own devices.
+The picture is game art: keep it, and APKs built with it, on your own devices. Without it the app has its own icon.
 usage: make_icon.py <ds.exe> [res dir]"""
 import os, struct, sys
 
 def main():
     b = open(sys.argv[1], 'rb').read()
-    res = sys.argv[2] if len(sys.argv) > 2 else 'android/app/src/main/res'
+    res = sys.argv[2] if len(sys.argv) > 2 else 'android/app/src/gameicon/res'
     pe = struct.unpack_from('<I', b, 60)[0]
     n = struct.unpack_from('<H', b, pe + 6)[0]
     opt = pe + 24

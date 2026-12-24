@@ -48,7 +48,7 @@ if(W64_GAME_DS)
       -Wl,--end-group)
 endif()
 # FSR 4 Lite (GPL-3.0, AMD's shaders and weights inside): a library of its own, dlopen()ed by gfx/hp_fsr4.c when chosen.
-if(W64_GAME_DS)
+if(W64_GAME_DS AND EXISTS "${ROOT}/third_party/fsr4lite/fsr412_lite.c")
   set(FSR4 ${ROOT}/third_party/fsr4lite)
   add_library(mlr_fsr4lite SHARED ${FSR4}/fsr412_lite.c ${FSR4}/fsr4_qnn.c ${FSR4}/fsr4lite_bridge.c)
   set_target_properties(mlr_fsr4lite PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)

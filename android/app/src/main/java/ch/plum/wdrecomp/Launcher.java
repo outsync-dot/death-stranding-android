@@ -274,7 +274,8 @@ public class Launcher extends Activity {
             l.add(choice(R.string.opt_fps, getString(R.string.opt_fps_note), String.valueOf(p.getInt(PREF_FPS, defaultFps())), new String[] { "30", "60" },
                     new String[] { "30 FPS", "60 FPS" }, v -> prefs().edit().putInt(PREF_FPS, Integer.parseInt(v)).apply()));
             boolean four = !"cranelift".equals(jit);
-            l.add(choice(R.string.opt_upscaler, getString(four ? R.string.opt_upscaler_note : R.string.opt_upscaler_no), four ? p.getString(PREF_UPSCALER, "fsr2") : "fsr2",
+            if (new File(getApplicationInfo().nativeLibraryDir, "libmlr_fsr4lite.so").isFile())    // not in the public APK
+                l.add(choice(R.string.opt_upscaler, getString(four ? R.string.opt_upscaler_note : R.string.opt_upscaler_no), four ? p.getString(PREF_UPSCALER, "fsr2") : "fsr2",
                     four ? new String[] { "fsr2", "fsr4" } : new String[] { "fsr2" }, new String[] { "FSR 2", "FSR 4 Lite" }, to(PREF_UPSCALER)));
             l.add(choice(R.string.opt_clock, getString(R.string.opt_clock_note), p.getBoolean(PREF_GPU_FULL, true) ? "full" : "auto", new String[] { "auto", "full" },
                     strings(R.string.val_auto, R.string.val_full), v -> prefs().edit().putBoolean(PREF_GPU_FULL, "full".equals(v)).apply()));
@@ -348,8 +349,30 @@ public class Launcher extends Activity {
             l.add(action(R.string.opt_log, getString(R.string.opt_log_note), R.string.val_copy, this::copyRuntimeLog));
             l.add(action(R.string.opt_log_export, "", R.string.val_export, this::exportRuntimeLog));
             l.add(action(R.string.opt_folders, getString(R.string.opt_folders_note), R.string.val_show, this::showFolders));
+            l.add(action(R.string.opt_licenses, getString(R.string.opt_licenses_note), R.string.val_show, this::showLicenses));
         }
         return l;
+    }
+
+    /** The licence texts from tools/licenses.py, one row per paragraph so that the D-pad can scroll them. */
+    private void showLicenses() {
+        String all;
+        try (java.io.InputStream in = getAssets().open("licenses.txt")) {
+            java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+            byte[] part = new byte[65536];
+            for (int n; (n = in.read(part)) > 0; ) b.write(part, 0, n);
+            all = b.toString("UTF-8");
+        } catch (Exception e) { all = String.valueOf(e.getMessage()); }
+        android.widget.ListView list = new android.widget.ListView(this);
+        list.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_list_item_1, all.trim().split("\\n\\s*\\n")) {
+            @Override public View getView(int i, View v, android.view.ViewGroup g) {
+                TextView t = (TextView) super.getView(i, v, g);
+                t.setTextSize(13);
+                t.setMinHeight(0);
+                return t;
+            }
+        });
+        new AlertDialog.Builder(this).setTitle(R.string.opt_licenses).setView(list).setPositiveButton(R.string.btn_close, null).show();
     }
 
     private void confirm(int title, int yes, Runnable r) {
@@ -922,7 +945,7 @@ public class Launcher extends Activity {
         boolean owned = SteamLogin.owned(this);
         boolean first = owned && ok && !have && !job && !busy && canRecompile();
         String jit = p.getString(PREF_JIT, "fex");
-        sub.setText(subtitle());
+        sub.setText("fex".equals(jit) && !RecompImporter.installed(userDir(this)) && RecompileService.available(this) ? R.string.subtitle_setup : subtitle());
         version.setText(getString(R.string.version, BuildConfig.VERSION_NAME));
         skip.setVisibility(first ? View.VISIBLE : View.GONE);
         land.setStill(job || busy);

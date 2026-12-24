@@ -1,6 +1,7 @@
 #!/bin/sh
 # One-shot Dual-Mode Android APK build for Death Stranding (Decima, Win64 D3D12, arm64-v8a):
 #   tools/build.sh --lazy                                     -> out/DeathStranding-Android-<ver>.apk
+#   tools/build.sh --public                                   -> out/DeathStranding-Android-Public-<ver>.apk (may be shared)
 #   tools/build.sh --aot <game dir | ZIP | ds.exe>   -> out/DeathStranding-Android-AOT-<ver>.apk
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,6 +14,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --lazy)
       MODE="lazy"; shift ;;
+    --public)
+      WD_PUBLIC=1; shift ;;
     --aot)
       MODE="aot"; GAME=${2:?--aot requires a path to your Death Stranding folder, ZIP, or ds.exe}; shift 2 ;;
     --caps|--tso|--limit|--jobs)
@@ -25,6 +28,9 @@ while [ $# -gt 0 ]; do
       fi ;;
   esac
 done
+
+export WD_PUBLIC
+if [ "$WD_PUBLIC" = 1 ] && [ "$MODE" = aot ]; then echo "--public never contains code from the game"; exit 2; fi
 
 SDK=${ANDROID_SDK:-/sdk}
 [ -d "$SDK/ndk/27.3.13750724" ] || { echo "ANDROID_SDK ($SDK) has no ndk/27.3.13750724"; exit 1; }
@@ -111,8 +117,8 @@ LIFTED=$("$NM" -D android/app/src/main/jniLibs/arm64-v8a/libmain.so 2>/dev/null 
 "$READELF" -lW android/app/src/main/jniLibs/arm64-v8a/libmain.so | grep LOAD
 echo "Clean-room ELF check PASS (0 lifted symbols)"
 
-echo "== 6/7 launcher icon"
-[ -f android/app/src/main/res/drawable-nodpi/ic_game.png ] || { echo "no icon yet: python3 tools/make_icon.py <your ds.exe>"; exit 1; }
+echo "== 6/7 licences"
+python3 tools/licenses.py android/app/src/main/assets/licenses.txt
 
 echo "== 7/7 build, 16-KiB zipalign & v2+v3 sign APK (no v4 .idsig)"
 if [ -z "$WD_KEYSTORE" ]; then
@@ -134,6 +140,9 @@ RAW="android/app/build/outputs/apk/release/app-release.apk"
 ALIGNED="$ROOT/work/wd-aligned.apk"
 if [ "$MODE" = "aot" ]; then
   OUT="out/DeathStranding-Android-AOT-$VER.apk"
+elif [ "$WD_PUBLIC" = 1 ]; then
+  OUT="out/DeathStranding-Android-Public-$VER.apk"
+  if unzip -l "$RAW" | grep -iE "fsr4|assets/aot|\.png$"; then echo "ERROR: these must not be in a public APK"; exit 1; fi
 else
   OUT="out/DeathStranding-Android-$VER.apk"
 fi

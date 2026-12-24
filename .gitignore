@@ -28,7 +28,9 @@ __pycache__/
 .DS_Store
 
 # game files, code recompiled from them, and anything taken from them (tools/make_icon.py makes the icon)
-android/app/src/main/res/drawable-nodpi/ic_game.png
+android/app/src/gameicon/res/drawable-nodpi/ic_game.png
+# made by tools/licenses.py
+android/app/src/main/assets/licenses.txt
 *.dat
 *.fat
 *.bik

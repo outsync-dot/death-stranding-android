@@ -1,4 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- the launcher shows the middle two thirds -->
-<inset xmlns:android="http://schemas.android.com/apk/res/android"
-    android:drawable="@drawable/ic_game" android:inset="15%" />
+<!-- our own picture: an upside-down rainbow over hills, as in the launcher (the launcher shows the middle two thirds) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M0,0H108V108H0Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="54" android:startY="10" android:endX="54" android:endY="80"
+                android:startColor="#FF22343E" android:endColor="#FF93AFB6" />
+        </aapt:attr>
+    </path>
+    <path android:strokeColor="#FFC9705F" android:strokeWidth="3.2" android:pathData="M14,18A40,40 0 0 0 94,18" />
+    <path android:strokeColor="#FFE3B04B" android:strokeWidth="3.2" android:pathData="M17,18A37,37 0 0 0 91,18" />
+    <path android:strokeColor="#FF7FB58A" android:strokeWidth="3.2" android:pathData="M20,18A34,34 0 0 0 88,18" />
+    <path android:strokeColor="#FF6FA9CC" android:strokeWidth="3.2" android:pathData="M23,18A31,31 0 0 0 85,18" />
+    <path android:strokeColor="#FF8C82B5" android:strokeWidth="3.2" android:pathData="M26,18A28,28 0 0 0 82,18" />
+    <path android:fillColor="#FF4C666F" android:pathData="M0,74L14,66L24,69L38,60L47,64L58,67L72,58L84,65L95,62L108,69V108H0Z" />
+    <path android:fillColor="#FF263A43" android:pathData="M0,82L16,77L30,80L44,72L56,76L70,80L86,73L108,80V108H0Z" />
+    <path android:fillColor="#FF0F1A20" android:pathData="M0,91L20,86L40,89L62,84L82,88L108,85V108H0Z" />
+</vector>

@@ -16,12 +16,14 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --lazy)
       MODE="lazy"; shift ;;
+    --public)   # an APK that may be shared: no FSR 4, own icon
+      MODE="lazy"; WD_PUBLIC=1; shift ;;
     --aot)
       MODE="aot"; GAME=${2:?--aot requires a path to your Death Stranding folder, ZIP, or ds.exe}; shift 2 ;;
     --caps|--tso|--limit|--jobs)
       EXTRA_AOT_ARGS="$EXTRA_AOT_ARGS $1 ${2:?$1 requires a value}"; shift 2 ;;
     -h|--help)
-      echo "usage: ./build.sh [--lazy] | [--aot] <Death Stranding folder, ZIP, or ds.exe> [--caps 0|7] [--tso 3] [--limit N]"
+      echo "usage: ./build.sh [--lazy] | [--public] | [--aot] <Death Stranding folder, ZIP, or ds.exe> [--caps 0|7] [--tso 3] [--limit N]"
       exit 0 ;;
     *)
       if [ -z "$GAME" ]; then
@@ -47,6 +49,7 @@ if [ "$MODE" = "lazy" ]; then
     -e WD_KEYSTORE_PASSWORD="${WD_KEYSTORE_PASSWORD:-}" \
     -e WD_KEY_ALIAS="${WD_KEY_ALIAS:-}" \
     -e WD_KEY_PASSWORD="${WD_KEY_PASSWORD:-}" \
+    -e WD_PUBLIC="${WD_PUBLIC:-}" \
     "$IMAGE" sh tools/build.sh --lazy
 fi
 

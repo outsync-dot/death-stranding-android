@@ -22,7 +22,7 @@ Building the Android APK fetches and links the following open-source third-party
 ## vkd3d-proton
 - **Project**: <https://github.com/HansKristian-Work/vkd3d-proton>
 - **License**: GNU LGPL 2.1 or later (<https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html>)
-- **Usage**: Direct3D 12 on Vulkan. `gfx/vkd3d/swapchain.*.c` are changed copies of its `libs/vkd3d/swapchain.c` and stay under the LGPL; `gfx/vkd3d/prepare.py` changes other files of it.
+- **Usage**: Direct3D 12 on Vulkan. `gfx/vkd3d/swapchain.*.c` are changed copies of its `libs/vkd3d/swapchain.c` and stay under the LGPL; `gfx/vkd3d/prepare.py` changes other files of it. It is linked into `libmain.so`; with this repository you can build the app with your own version of it.
 
 ## SDL3 (3.2.12)
 - **Project**: <https://github.com/libsdl-org/SDL>
@@ -49,7 +49,7 @@ Building the Android APK fetches and links the following open-source third-party
 
 ## FSR 4 Lite engine (Death Stranding build)
 - **Project**: Winlator-NeuralScale <https://github.com/michaelisomer-cyber/Winlator-NeuralScale>, as changed by Machlator <https://github.com/K1rAQu/Machlator> (`runtime/third_party/fsr4lite`)
-- **License**: GPL-3.0 (`third_party/fsr4lite/LICENSE`); AMD's compiled FSR 4.1.2 shaders and weights in `data/` are marked MIT by those projects (`AMD-FidelityFX-SDK-MIT.txt`), not confirmed against AMD's SDK 2.4.0 licence. Do not redistribute an APK with this library before checking that.
+- **License**: GPL-3.0 (`third_party/fsr4lite/LICENSE`); AMD's compiled FSR 4.1.2 shaders and weights in `data/` are marked MIT by those projects (`AMD-FidelityFX-SDK-MIT.txt`), not confirmed against AMD's SDK 2.4.0 licence. Do not redistribute an APK with this library before checking that; `./build.sh --public` leaves it out.
 - **Usage**: optional upscaler in its own library, `libmlr_fsr4lite.so`, opened by `gfx/hp_fsr4.c`.
 
 ## FEX-Emu
@@ -57,7 +57,13 @@ Building the Android APK fetches and links the following open-source third-party
 - **License**: MIT
 - **Usage**: optional x86-64 translator. Our changes are in `third_party/fex-ds`.
 
+## Bloodframe
+- **Project**: <https://github.com/ducvd89/bloodframe>, based on lsfg-vk
+- **License**: MIT
+- **Usage**: runs frame generation (`libbloodframe.so`): MAKO-FG, or the shaders in the player's own `Lossless.dll`, which is never included.
+
 ## MAKO-FG
+- **Credit**: MAKO FG by Eugenio Segala, unchanged. Licence text: <https://creativecommons.org/licenses/by-nc/4.0/>
 - **License**: CC BY-NC (`android/app/src/main/assets/mako-fg/LICENSE-MAKO-FG.txt`): non-commercial use only.
 - **Usage**: optional frame generation; its network files are in `android/app/src/main/assets/mako-fg`.
 

@@ -1,5 +1,8 @@
 plugins { id("com.android.application") }
 
+/* WD_PUBLIC=1: an APK that may be shared, without FSR 4 (AMD's licence is unclear) and the game's own icon */
+val isPublic = System.getenv("WD_PUBLIC") == "1"
+
 android {
     namespace = "ch.plum.wdrecomp"
     compileSdk = 35
@@ -15,8 +18,8 @@ android {
         manifestPlaceholders["extractLibs"] = "true"
         minSdk = 29
         targetSdk = 35
-        versionCode = 38
-        versionName = "0.1.31"
+        versionCode = 39
+        versionName = "0.1.32"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("WD_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
@@ -25,6 +28,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            if (isPublic) excludes += "**/libmlr_fsr4lite.so"
             /* Preserve patchelf-patched .dynstr PT_LOAD alignment on prebuilt Turnip;
              * AGP's llvm-strip shifts .dynstr offset and breaks dlopen on Android 15/16. */
             keepDebugSymbols += "**/libvulkan_turnip.so"
@@ -49,6 +53,8 @@ android {
             signingConfig = signingConfigs.getByName(if (ks != null) "own" else "debug")
         }
     }
+    if (!isPublic && file("src/gameicon/res/drawable-nodpi/ic_game.png").exists())
+        for (t in listOf("debug", "release")) sourceSets.getByName(t).res.srcDir("src/gameicon/res")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

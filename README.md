@@ -6,6 +6,11 @@ on Android. The game's code is recompiled to ARM64 from your own files; there is
 You need your own PC copy (the folder with `ds.exe`, about 75 GB). No game files are in this project.
 Code recompiled from your copy, the app icon (taken from `ds.exe`) and APKs containing them stay on your own devices.
 
+## Download
+An early test version is under [Releases](https://github.com/outsync-dot/death-stranding-android/releases) (`DeathStranding-Android-Public-<version>.apk`).
+It has only been tested on a Retroid Pocket 6 (Snapdragon 8 Gen 2, 8 GB RAM, Android 13). You need your own Steam copy, and about
+80 GB of free space for it. The app contains no game files. For non-commercial use only, because of MAKO FG's licence.
+
 ## Steam sign-in
 The game only starts for people who own it on Steam. On the first start the app shows a QR code; approve it in the Steam app
 on your phone. The app asks Steam once whether the account owns Death Stranding Director's Cut (app 1850570), then ends that
@@ -21,14 +26,16 @@ On a Windows PC with the Steam game and [Docker Desktop](https://www.docker.com/
 Without a PC: tap the big **Recompile** button in the app (or **Settings > Advanced > Recompile on this device**) (`RecompileService.java`; the compiler is `jit/dsllc`, built with
 `tools/build_dsllc.sh` from LLVM 18.1.8 into `third_party/dsllc`).
 
-It works with Steam build 13300582 only. The file contains the game's code: never share it, and never import one from
+Recompiling works with Steam build 13300582 only (the public one since January 2024). Any other `ds.exe` is refused; the app may
+still run it through FEX, more slowly, but nobody has tested that. The file contains the game's code: never share it, and never import one from
 someone else. On Linux: build `docker/recompile/Dockerfile` and run it with the game folder on `/game` (read-only) and an
 output folder on `/out`.
 
 ## Build
 ```sh
-python3 tools/make_icon.py "/path/to/ds.exe"   # once
-WD_DOCKER_IMAGE=wdrecomp-build:3 ./build.sh --lazy
+python3 tools/make_icon.py "/path/to/ds.exe"   # optional: the game's own icon, for your own devices only
+./build.sh --lazy
+./build.sh --public   # an APK that may be shared: no FSR 4, our own icon
 ```
 Not in this repo, and needed for a full build: `third_party/fsr4lite` (FSR 4 Lite, see THIRD_PARTY_NOTICES.md for its
 unresolved AMD licence), `third_party/bloodframe` (MAKO-FG library) and the FEX libraries, built from FEX at

@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">Death Stranding PC</string>
     <string name="subtitle_recomp">PC-Version, für ARM64 rekompiliert (AOT)</string>
+    <string name="subtitle_setup">PC-Version, in Schritt 3 für ARM64 rekompiliert</string>
     <string name="subtitle_fex">PC-Version, läuft mit FEX-Emu</string>
     <string name="subtitle_jit">PC-Version, läuft mit dem Cranelift-JIT</string>
     <string name="btn_play">Spielen</string>
@@ -189,4 +190,6 @@
     <string name="steam_no_net">Steam ist nicht erreichbar. Prüfe die Internetverbindung und versuche es erneut.</string>
     <string name="steam_odd">Steam hat unerwartet geantwortet. Versuche es später erneut.</string>
     <string name="steam_timeout">Niemand hat die Anmeldung bestätigt. Versuche es erneut.</string>
+    <string name="opt_licenses">Lizenzen</string>
+    <string name="opt_licenses_note">Die Open-Source-Projekte in dieser App</string>
 </resources>

@@ -15,7 +15,7 @@ FORBIDDEN_DIRS = ("build/", "work/", "out/", "third_party/", "ref/", "gen/", "ji
 ALLOWED_DIRS = ("third_party/fex-ds/",)
 ALLOWED_FILES = {"android/gradle/wrapper/gradle-wrapper.jar", "android/app/src/main/assets/mako-fg/weights.bin"}
 # taken from the game: stays on the owner's own devices
-GAME_ART = {"android/app/src/main/res/drawable-nodpi/ic_game.png"}
+GAME_ART = {"android/app/src/gameicon/res/drawable-nodpi/ic_game.png"}
 SECRET_PATTERNS = [
     re.compile(r"[\\/]Users[\\/](?!Player\b)\w+[\\/]AppData"),
     re.compile(r"\b192\.168\.\d+\.\d+\b"),
@@ -46,7 +46,7 @@ def main():
         if p.stat().st_size > 2 * 1024 * 1024:
             errs.append(f"file > 2 MiB: {rel} ({p.stat().st_size} B)")
             continue
-        if rel == "tools/audit_clean_tree.py":
+        if rel in ("tools/audit_clean_tree.py", "licenses/cephes.txt"):    # the licence quotes an old e-mail header
             continue
         try:
             txt = p.read_text(encoding="utf-8")

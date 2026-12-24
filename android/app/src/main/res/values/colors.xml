@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="ic_background">#D9AA5F</color>
+    <color name="ic_background">#22343E</color>
     <color name="slate">#0B1216</color>
     <color name="panel">#16222A</color>
     <color name="ice">#8FD3EA</color>
