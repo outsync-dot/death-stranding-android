@@ -1,0 +1,17 @@
+--- command.c
++++ command.c
+@@ -26729,11 +26729,14 @@
+     for (;;)
+     {
+         pthread_mutex_lock(&queue->queue_lock);
++        vkd3d_atomic_uint32_store_explicit(&queue->hp_phase, 0, vkd3d_memory_order_relaxed);
+         while (queue->submissions_count == 0)
+             pthread_cond_wait(&queue->queue_cond, &queue->queue_lock);
+ 
+         queue->submissions_count--;
+         submission = queue->submissions[0];
++        vkd3d_atomic_uint32_store_explicit(&queue->hp_phase, submission.type == VKD3D_SUBMISSION_WAIT ? 1 :
++                submission.type == VKD3D_SUBMISSION_QUEUE_USING_CALLBACK ? 3 : 2, vkd3d_memory_order_relaxed);
+         memmove(queue->submissions, queue->submissions + 1, queue->submissions_count * sizeof(submission));
+         pthread_mutex_unlock(&queue->queue_lock);
+ 

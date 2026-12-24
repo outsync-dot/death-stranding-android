@@ -1,0 +1,14 @@
+lod_scale=2
+max_shadowmap_size=2
+postprocess_ao=1
+postprocess_ssr=1
+postprocess_dof=0
+postprocess_motionblur=0
+anti-aliasing=0
+nvidia_nis=0
+nvidia_nis_mode=0
+amd_fsr2=1
+amd_fsr2_mode=1
+limit_fps=60
+window_mode=1
+streaming_memory_mb=1536

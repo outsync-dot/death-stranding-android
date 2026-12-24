@@ -1,0 +1,145 @@
+--- command.c
++++ command.c
+@@ -28,6 +28,18 @@
+ #include "vkd3d_renderdoc.h"
+ #endif
+ 
++/* hp: frame recorder (runtime, zzz_ds_compat.c; live tr=1) */
++extern volatile int hp_trace_on;
++void hp_trace(int kind, uint64_t a, uint64_t b);
++
++/* hp: a frame goes to the GPU in pieces of at least this many command lists, two pieces in line at a time, so short work from
++ * the game's other queues (all share one hardware queue here, without preemption) does not wait for the whole frame. 0: off.
++ * vkd3d's own staggered submission is off with suspended render passes; HP_CUT_OK in cmd_cost marks the command buffers after
++ * which no render pass is suspended. */
++int hp_frame_cut = 4;
++#define HP_CUT_OK 0x80000000u
++#define HP_TR(k, a, b) do { if (__builtin_expect(hp_trace_on, 0)) hp_trace(k, (uint64_t)(uintptr_t)(a), (uint64_t)(b)); } while (0)
++
+ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_worker *worker, uint64_t value);
+ static void d3d12_command_queue_add_submission(struct d3d12_command_queue *queue,
+         const struct d3d12_command_queue_submission *sub);
+@@ -969,6 +981,7 @@
+     bool signal_null_event_cond = false;
+     unsigned int i, j;
+ 
++    HP_TR('F', &fence->ID3D12Fence_iface, fence->virtual_value);
+     for (i = 0, j = 0; i < fence->event_count; ++i)
+     {
+         struct vkd3d_waiting_event *current = &fence->events[i];
+@@ -1493,6 +1506,7 @@
+     struct d3d12_fence *fence = impl_from_ID3D12Fence1(iface);
+ 
+     TRACE("iface %p, value %#"PRIx64", event %p.\n", iface, value, event);
++    HP_TR('E', iface, value);
+ 
+     return d3d12_fence_set_event_on_completion(fence, value, event);
+ }
+@@ -24113,6 +24127,7 @@
+     unsigned int i;
+     HRESULT hr;
+ 
++    HP_TR('X', iface, command_list_count);
+     TRACE("iface %p, command_list_count %u, command_lists %p.\n",
+             iface, command_list_count, command_lists);
+ 
+@@ -24396,6 +24411,7 @@
+ 
+         if (need_suspend_fixup || !cmd_list->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer)
+         {
++            const bool hp_can_cut = command_queue->device->workarounds.tiler_suspend_resume;
+             struct d3d12_command_list *sub_cmd_list;
+             unsigned int sub_i;
+ 
+@@ -24417,6 +24433,8 @@
+             }
+ 
+             fixup_sink_begin_index = UINT32_MAX;
++            if (hp_can_cut && cmd_submit_count)
++                cmd_cost[cmd_submit_count - 1] |= HP_CUT_OK;
+         }
+         else if (fixup_sink_begin_index == UINT32_MAX)
+         {
+@@ -24529,6 +24547,8 @@
+     struct d3d12_command_queue_submission sub;
+ 
+     TRACE("iface %p, fence %p, value %#"PRIx64".\n", iface, fence_iface, value);
++    HP_TR('q', iface, fence_iface);
++    HP_TR('S', fence_iface, value);
+ 
+     d3d12_fence_iface_inc_ref((d3d12_fence_iface *)fence_iface);
+ 
+@@ -24547,6 +24567,8 @@
+     uint64_t ticket = 0;
+ 
+     TRACE("iface %p, fence %p, value %#"PRIx64".\n", iface, fence_iface, value);
++    HP_TR('q', iface, fence_iface);
++    HP_TR('Q', fence_iface, value);
+ 
+     d3d12_fence_iface_inc_ref((d3d12_fence_iface *)fence_iface);
+ 
+@@ -25848,6 +25870,7 @@
+     VkSemaphoreSubmitInfo signal_semaphore_infos[2];
+     VkSemaphoreSubmitInfo *binary_semaphore_info;
+     bool stagger_submissions, is_first, is_last;
++    unsigned int hp_cut, hp_lists;
+     VkSemaphoreSubmitInfo wait_semaphore_info;
+     uint32_t cmd_index, cmd_count, total_cost;
+     struct vkd3d_fence_wait_info fence_info;
+@@ -25866,6 +25889,9 @@
+           command_queue, exec->cmd_count, exec->cmd);
+ 
+     stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
++    hp_cut = 0;
++    if (command_queue->device->workarounds.tiler_suspend_resume && command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
++        hp_cut = max(hp_frame_cut, 0);
+ 
+     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
+     {
+@@ -25991,6 +26017,21 @@
+             if (total_cost < VKD3D_COMMAND_COST_MERGE_THRESHOLD)
+                 cmd_count = exec->cmd_count - cmd_index;
+         }
++        else if (hp_cut)
++        {
++            /* Up to the next safe cut after hp_cut lists; a rest smaller than that goes along. */
++            unsigned int hp_end = 0;
++            hp_lists = 0;
++            for (cmd_count = 0; cmd_index + cmd_count < exec->cmd_count; cmd_count++)
++            {
++                if (exec->cmd[cmd_index + cmd_count].deviceMask & VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE)
++                    break;
++                if ((exec->cmd_cost[cmd_index + cmd_count] & HP_CUT_OK) && ++hp_lists == hp_cut)
++                    hp_end = cmd_count + 1;
++            }
++            if (hp_end && hp_lists >= 2 * hp_cut)
++                cmd_count = hp_end;
++        }
+         else
+         {
+             /* Submit everything at once, until we hit a fallback queue submission. Pick that up next iteration. */
+@@ -26089,6 +26130,7 @@
+         }
+         else
+             hp_gp_submitted(command_queue->device, vkd3d_queue, hp_gp_now());
++        HP_TR('C', cmd_count, signal_semaphore_infos[0].value);
+ 
+         if (is_first)
+             d3d12_command_queue_finalize_waits(command_queue, vr);
+@@ -26107,7 +26149,7 @@
+         memset(submit_desc, 0, sizeof(submit_desc));
+         num_submits = 0;
+ 
+-        if (stagger_submissions)
++        if (stagger_submissions || (hp_cut && !(is_first && is_last)))
+         {
+             vkd3d_queue_release(vkd3d_queue);
+ 
+@@ -26780,6 +26822,7 @@
+ 
+         case VKD3D_SUBMISSION_EXECUTE:
+             VKD3D_REGION_BEGIN(queue_execute);
++            HP_TR('s', &queue->ID3D12CommandQueue_iface, 0);
+             cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "EXECUTE");
+ 
+             memset(&transition_cmd, 0, sizeof(transition_cmd));

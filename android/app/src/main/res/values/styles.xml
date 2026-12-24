@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Launcher" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/slate</item>
+        <item name="android:colorAccent">@color/ice</item>
+        <item name="android:alertDialogTheme">@style/LauncherDialog</item>
+    </style>
+    <style name="LauncherDialog" parent="@android:style/Theme.DeviceDefault.Dialog.Alert">
+        <item name="android:colorAccent">@color/ice</item>
+        <item name="android:colorBackground">@color/panel</item>
+        <item name="android:colorBackgroundFloating">@color/panel</item>
+    </style>
+</resources>

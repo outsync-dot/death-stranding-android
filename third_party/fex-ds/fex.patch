@@ -1,0 +1,156 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 138d7ff..c91c2eb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -90,7 +90,7 @@ if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+   message(FATAL_ERROR "Unsupported pointer size ${CMAKE_SIZEOF_VOID_P}."
+     " FEX only supports 64-bit (8-byte pointer) systems."
+     " If you believe this is in error, file an issue.")
+-elseif (NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
++elseif (NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Android"))
+   message(FATAL_ERROR "Unsupported system type ${CMAKE_SYSTEM_NAME}."
+     " FEX only supports Linux and Windows."
+     " If you believe this is in error, file an issue.")
+diff --git a/FEXCore/Source/Interface/Core/CPUID.h b/FEXCore/Source/Interface/Core/CPUID.h
+index 52cad30..cad21ea 100644
+--- a/FEXCore/Source/Interface/Core/CPUID.h
++++ b/FEXCore/Source/Interface/Core/CPUID.h
+@@ -32,6 +32,9 @@ private:
+ public:
+   CPUIDEmu(const FEXCore::Context::ContextImpl* ctx);
+ 
++  // Embedder override (DsBridge): returns true and fills {eax, ebx, ecx, edx} to replace a leaf.
++  static inline bool (*CPUIDOverride)(uint32_t Function, uint32_t Leaf, uint32_t* Out) = nullptr;
++
+   void SetCPUIDHostFeatures(const FEXCore::CPUID::ARMFeatureRegisters& FeatureRegs) {
+     ARMRegisters = FeatureRegs;
+   }
+@@ -41,6 +44,12 @@ public:
+   constexpr static uint64_t CACHELINE_SIZE = 64;
+ 
+   FEXCore::CPUID::FunctionResults RunFunction(uint32_t Function, uint32_t Leaf) const {
++    if (CPUIDOverride) {
++      FEXCore::CPUID::FunctionResults R {};
++      if (CPUIDOverride(Function, Leaf, &R.eax)) {
++        return R;
++      }
++    }
+     if (Function < Primary.size()) {
+       const auto Handler = Primary[Function];
+       return (this->*Handler)(Leaf);
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9340b62..db8922e 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -78,6 +78,15 @@ $end_info$
+ #include <utility>
+ #include <xxhash.h>
+ 
++namespace FEXCore::Context {
++static bool (*g_HostExitCheck)(uint64_t) = nullptr;
++} // namespace FEXCore::Context
++extern "C" FEX_DEFAULT_VISIBILITY void fex_set_cpuid_override(bool (*Fn)(uint32_t, uint32_t, uint32_t*)) {
++  FEXCore::CPUIDEmu::CPUIDOverride = Fn;
++}
++extern "C" FEX_DEFAULT_VISIBILITY void fex_set_host_exit_check(bool (*Fn)(uint64_t)) {
++  FEXCore::Context::g_HostExitCheck = Fn;
++}
+ namespace FEXCore::Context {
+ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+   : HostFeatures {Features}
+@@ -185,6 +194,13 @@ uint64_t ContextImpl::RestoreRIPFromHostPC(FEXCore::Core::InternalThreadState* T
+   return Frame->State.rip;
+ }
+ 
++// ds-android: is HostPC inside the block this thread is running? (no fallback to a stale RIP; for the profiler)
++extern "C" FEX_DEFAULT_VISIBILITY bool fex_host_pc_in_block(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC) {
++  const uint64_t BlockBegin = Thread->CurrentFrame->State.InlineJITBlockHeader;
++  auto [InlineHeader, InlineTail] = GetFrameBlockInfo(Thread->CurrentFrame);
++  return InlineHeader && HostPC >= BlockBegin && HostPC < BlockBegin + InlineTail->Size;
++}
++
+ uint32_t ContextImpl::ReconstructCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, bool WasInJIT, const uint64_t* HostGPRs,
+                                                  uint64_t PSTATE) {
+   const auto Frame = Thread->CurrentFrame;
+@@ -312,6 +328,32 @@ void ContextImpl::SetXMMRegistersFromState(FEXCore::Core::InternalThreadState* T
+ 
+ void ContextImpl::SetFlagsFromCompactedEFLAGS(FEXCore::Core::InternalThreadState* Thread, uint32_t EFLAGS) {
+   const auto Frame = Thread->CurrentFrame;
++  // ds-android: the embedder calls this on every host call, nearly always with only the arithmetic
++  // flags (and DF) set. Same result as the loop below, without walking 32 bits.
++  constexpr uint32_t CommonFlags = (1U << X86State::RFLAG_CF_RAW_LOC) | (1U << X86State::RFLAG_RESERVED_LOC) | (1U << X86State::RFLAG_PF_RAW_LOC) |
++                                   (1U << X86State::RFLAG_AF_RAW_LOC) | (1U << X86State::RFLAG_ZF_RAW_LOC) | (1U << X86State::RFLAG_SF_RAW_LOC) |
++                                   (1U << X86State::RFLAG_IF_LOC) | (1U << X86State::RFLAG_DF_RAW_LOC) | (1U << X86State::RFLAG_OF_RAW_LOC);
++  if ((EFLAGS & ~CommonFlags) == 0) [[likely]] {
++    static_assert(X86State::RFLAG_NZCV_LOC == 24 && FEXCore::Core::CPUState::NUM_EFLAG_BITS == 32);
++    auto* Flags = Frame->State.flags;
++    Flags[X86State::RFLAG_RESERVED_LOC] = 1;
++    Flags[3] = 0;
++    Flags[5] = 0;
++    Flags[X86State::RFLAG_TF_RAW_LOC] = 0;
++    Flags[X86State::RFLAG_IF_LOC] = 1;
++    Flags[X86State::RFLAG_DF_RAW_LOC] = (EFLAGS & (1U << X86State::RFLAG_DF_RAW_LOC)) ? 0xff : 1;
++    memset(&Flags[12], 0, 12);
++    memset(&Flags[28], 0, 4);
++    Frame->State.af_raw = EFLAGS & (1U << X86State::RFLAG_AF_RAW_LOC); // bit 4 in both forms
++    Frame->State.pf_raw = ((EFLAGS >> X86State::RFLAG_PF_RAW_LOC) & 1) ^ 1;
++    const uint32_t NZCV = (((EFLAGS >> X86State::RFLAG_OF_RAW_LOC) & 1) << IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_OF_RAW_LOC)) |
++                          ((((EFLAGS >> X86State::RFLAG_CF_RAW_LOC) & 1) ^ 1) << IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_CF_RAW_LOC)) |
++                          (((EFLAGS >> X86State::RFLAG_ZF_RAW_LOC) & 1) << IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_ZF_RAW_LOC)) |
++                          (((EFLAGS >> X86State::RFLAG_SF_RAW_LOC) & 1) << IR::OpDispatchBuilder::IndexNZCV(X86State::RFLAG_SF_RAW_LOC));
++    memcpy(&Flags[X86State::RFLAG_NZCV_LOC], &NZCV, sizeof(NZCV));
++    return;
++  }
++
+   for (size_t i = 0; i < FEXCore::Core::CPUState::NUM_EFLAG_BITS; ++i) {
+     switch (i) {
+     case X86State::RFLAG_OF_RAW_LOC:
+@@ -545,6 +587,22 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     }
+   }
+ 
++  // ds-android: a guest branch to an address outside the guest images (a native runtime function,
++  // an HLE sentinel, the return sentinel) leaves the JIT through the syscall handler with RIP = target.
++  if (!HasCustomIR && g_HostExitCheck && g_HostExitCheck(GuestRIP)) {
++    TotalInstructions = 1;
++    TotalInstructionsLength = 1;
++    auto* emit = Thread->OpDispatcher.get();
++    auto IRHeader = emit->_IRHeader(emit->Invalid(), GuestRIP, 0, 0, 0, 0);
++    auto Block = emit->CreateCodeNode(true, 0);
++    IRHeader.first->Blocks = emit->WrapNode(Block);
++    emit->SetCurrentCodeBlock(Block);
++    emit->_StoreContextGPR(IR::OpSize::i64Bit, emit->Constant(GuestRIP), offsetof(Core::CPUState, rip));
++    emit->_Syscall();
++    emit->_ExitFunction(IR::OpSize::i64Bit, emit->Constant(GuestRIP), IR::BranchHint::None, emit->Invalid(), emit->Invalid());
++    HasCustomIR = true;
++  }
++
+   if (!HasCustomIR) {
+     const auto* GuestCode = reinterpret_cast<const uint8_t*>(GuestRIP);
+ 
+diff --git a/FEXCore/Source/Utils/AllocatorHooks.cpp b/FEXCore/Source/Utils/AllocatorHooks.cpp
+index 63f84a8..2a4024b 100644
+--- a/FEXCore/Source/Utils/AllocatorHooks.cpp
++++ b/FEXCore/Source/Utils/AllocatorHooks.cpp
+@@ -230,7 +230,7 @@ void* memalign(size_t align, size_t s) {
+   return ::memalign(align, s);
+ }
+ void* valloc(size_t size) {
+-  return ::valloc(size);
++  return ::memalign(4096, size);
+ }
+ int posix_memalign(void** r, size_t a, size_t s) {
+   return ::posix_memalign(r, a, s);
+diff --git a/Source/Tools/CMakeLists.txt b/Source/Tools/CMakeLists.txt
+index 4e4320f..3c05461 100644
+--- a/Source/Tools/CMakeLists.txt
++++ b/Source/Tools/CMakeLists.txt
+@@ -23,6 +23,8 @@ if (NOT MINGW)
+   add_subdirectory(FEXBash/)
+   add_subdirectory(FEXOfflineCompiler/)
+   add_subdirectory(CodeSizeValidation/)
++  add_subdirectory(DsSmoke/)
++  add_subdirectory(DsBridge/)
+   add_subdirectory(LinuxEmulation/)
+ 
+   add_subdirectory(FEXInterpreter/)

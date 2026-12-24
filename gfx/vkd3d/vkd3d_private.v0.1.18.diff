@@ -1,0 +1,10 @@
+--- vkd3d_private.h
++++ vkd3d_private.h
+@@ -3996,6 +3996,7 @@
+     bool serializing_semaphore_signaled;
+ 
+     uint32_t inflight_submissions;
++    uint32_t hp_phase; /* hp: what the submission thread is doing, see hp_tl_worker */
+ 
+     struct
+     {

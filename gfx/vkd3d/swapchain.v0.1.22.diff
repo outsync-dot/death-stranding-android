@@ -1,0 +1,10 @@
+--- swapchain.c
++++ swapchain.c
+@@ -1105,6 +1105,7 @@
+ 
+     TRACE("iface %p, SyncInterval %u, PresentFlags #%x, pPresentParameters %p.\n",
+             iface, SyncInterval, PresentFlags, pPresentParameters);
++    { extern volatile int hp_trace_on; void hp_trace(int kind, uint64_t a, uint64_t b); if (hp_trace_on) hp_trace('P', chain->user.present_count, 0); }
+     (void)pPresentParameters;
+ 
+     /* Defer this to DXVK DXGI since it checks the HWND directly. */
