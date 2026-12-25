@@ -166,6 +166,11 @@
     <string name="opt_cache">Code- und Shader-Cache</string>
     <string name="opt_log">Runtime-Log</string>
     <string name="opt_log_note">Zum Melden von Problemen</string>
+    <string name="opt_drvcheck">Grafiktreiber prüfen</string>
+    <string name="opt_drvcheck_note">Zeigt, ob das Spiel damit starten kann. Geht ohne Spieldateien.</string>
+    <string name="drvcheck_busy">Grafiktreiber wird geprüft…</string>
+    <string name="drvcheck_stopped">Der Treiber ist abgestürzt oder antwortet nicht. Letzter Schritt: %1$s</string>
+    <string name="opt_log_export_note">Eine Textdatei für Fehlerberichte. Deine Steam-ID wird entfernt.</string>
     <string name="opt_log_export">Log exportieren</string>
     <string name="opt_folders">Ordner</string>
     <string name="opt_folders_note">Wo Spiel, Spielstände und Einstellungen liegen</string>

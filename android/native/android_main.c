@@ -295,6 +295,39 @@ static void *tap_thread(void *arg)
     return NULL;
 }
 
+/* "Check graphics driver" (DriverCheck.java, process ":check"): gfx/hp_drvcheck.c writes the report */
+extern void hp_driver_check(const char *path, const char *gpu, const char *driver) __attribute__((weak));
+JNIEXPORT void JNICALL Java_ch_plum_wdrecomp_DriverCheck_nativeRun(JNIEnv *env, jclass cls, jstring juser, jstring jtmp)
+{
+    (void)cls;
+    char tmp[1024] = "", p[1200];
+    const char *u = (*env)->GetStringUTFChars(env, juser, NULL), *t = (*env)->GetStringUTFChars(env, jtmp, NULL);
+    if (u) { snprintf(w64_userdir, 1024, "%s", u); (*env)->ReleaseStringUTFChars(env, juser, u); }
+    if (t) { snprintf(tmp, sizeof tmp, "%s", t); (*env)->ReleaseStringUTFChars(env, jtmp, t); }
+    snprintf(p, sizeof p, "%s/driver_check.log", w64_userdir);
+    unlink(p);
+    setenv("W64_LOGFILE", p, 1);
+    snprintf(p, sizeof p, "%s/driver_check_vkd3d.log", w64_userdir);
+    unlink(p);
+    setenv("VKD3D_LOG_FILE", p, 1);
+    setenv("VKD3D_DEBUG", "warn", 1);
+    setenv("VKD3D_SHADER_CACHE_PATH", "0", 1);   /* leave the game's shader cache alone */
+    static uint8_t altstack[1 << 16];
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack };
+    sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = on_fault;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    sigaction(SIGILL, &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+    wdLoadCustomVulkanDriver(tmp);
+    snprintf(p, sizeof p, "%s/driver_report.txt", w64_userdir);
+    if (hp_driver_check) hp_driver_check(p, wdGetDetectedGpu(), wdGetVulkanDriverSummary());
+}
+
 JNIEXPORT void JNICALL Java_ch_plum_wdrecomp_WdActivity_nativeTap(JNIEnv *env, jclass cls, jfloat x, jfloat y)
 {
     (void)env; (void)cls;
@@ -504,7 +537,11 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     }
     char logp[1200];
     snprintf(logp, sizeof logp, "%s/runtime.log", w64_userdir);
-    unlink(logp);
+    {   /* keep the log of the run before: people often start the game again before they export the log */
+        char prev[1200];
+        snprintf(prev, sizeof prev, "%s/runtime.prev.log", w64_userdir);
+        if (rename(logp, prev)) unlink(logp);
+    }
     setenv("W64_LOGFILE", logp, 0);
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }

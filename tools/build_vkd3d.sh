@@ -8,9 +8,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd); cd "$ROOT"
 T=${1:-host}
 git config --global --add safe.directory '*' 2>/dev/null || true
 SRC=build/vkd3d-src
-if [ ! -f $SRC/PREPARE_SHA256 ] || [ "$(cat $SRC/PREPARE_SHA256)" != "$(sha256sum gfx/vkd3d/prepare.py | cut -d' ' -f1)" ]; then
+SUM=$(cat gfx/vkd3d/prepare.py gfx/vkd3d/hp.patch | sha256sum | cut -d' ' -f1)
+if [ ! -f $SRC/PREPARE_SHA256 ] || [ "$(cat $SRC/PREPARE_SHA256)" != "$SUM" ]; then
   python3 gfx/vkd3d/prepare.py third_party/vkd3d-proton $SRC
-  sha256sum gfx/vkd3d/prepare.py | cut -d' ' -f1 > $SRC/PREPARE_SHA256
+  echo "$SUM" > $SRC/PREPARE_SHA256
   rm -rf build/vkd3d-$T
 fi
 # Only the static libraries: the runtime links them and provides hp_vkd3d_* itself, so

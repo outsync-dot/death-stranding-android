@@ -36,8 +36,8 @@ if(W64_GAME_DS)
   # Direct3D 12 through vkd3d-proton (static, built by tools/build_vkd3d.sh android)
   set(VKD3D_BUILD "${ROOT}/build/vkd3d-android" CACHE PATH "vkd3d-proton Android build dir")
   set(VKD3D_SRC "${ROOT}/build/vkd3d-src")
-  target_sources(main PRIVATE ${ROOT}/gfx/hp_d3d12.c ${ROOT}/gfx/hp_fsr4.c)
-  set_source_files_properties(${ROOT}/gfx/hp_d3d12.c ${ROOT}/gfx/hp_fsr4.c PROPERTIES INCLUDE_DIRECTORIES
+  target_sources(main PRIVATE ${ROOT}/gfx/hp_d3d12.c ${ROOT}/gfx/hp_fsr4.c ${ROOT}/gfx/hp_drvcheck.c)
+  set_source_files_properties(${ROOT}/gfx/hp_d3d12.c ${ROOT}/gfx/hp_fsr4.c ${ROOT}/gfx/hp_drvcheck.c PROPERTIES INCLUDE_DIRECTORIES
       "${VKD3D_SRC}/include;${VKD3D_BUILD}/include;${VKD3D_SRC}/khronos/Vulkan-Headers/include")
   set(V ${VKD3D_BUILD})
   target_link_libraries(main PRIVATE -Wl,--start-group

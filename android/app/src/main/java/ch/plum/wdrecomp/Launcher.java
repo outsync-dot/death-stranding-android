@@ -339,6 +339,9 @@ public class Launcher extends Activity {
                 put(VulkanDriverManager.PREF_DRIVER_MODE, "auto");
                 say(R.string.drv_removed);
             })));
+            o = action(R.string.opt_drvcheck, getString(R.string.opt_drvcheck_note), R.string.btn_start, this::checkDriver);
+            o.on = !checking;
+            l.add(o);
             o = action(R.string.btn_import_steam, getString(R.string.opt_steam_note), R.string.btn_import_folder, this::askSteamImport);
             o.on = !busy && !RecompileService.running;
             l.add(o);
@@ -347,7 +350,7 @@ public class Launcher extends Activity {
             l.add(o);
             if (BuildConfig.LAZY_JIT) l.add(action(R.string.opt_cache, cacheSize, R.string.val_clear, this::clearCache));
             l.add(action(R.string.opt_log, getString(R.string.opt_log_note), R.string.val_copy, this::copyRuntimeLog));
-            l.add(action(R.string.opt_log_export, "", R.string.val_export, this::exportRuntimeLog));
+            l.add(action(R.string.opt_log_export, getString(R.string.opt_log_export_note), R.string.val_export, this::exportRuntimeLog));
             l.add(action(R.string.opt_folders, getString(R.string.opt_folders_note), R.string.val_show, this::showFolders));
             l.add(action(R.string.opt_licenses, getString(R.string.opt_licenses_note), R.string.val_show, this::showLicenses));
         }
@@ -488,7 +491,7 @@ public class Launcher extends Activity {
                 sb.append("\n--- stderr / JIT ---\n").append(errTail).append('\n');
             }
         }
-        String out = sb.toString();
+        String out = scrub(sb.toString());
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText("wd-runtime.log", out));
@@ -497,12 +500,77 @@ public class Launcher extends Activity {
         }
     }
 
+    private boolean checking;
+
+    /** Runs DriverCheck in its own process and shows how it ended: the report ends in "RESULT:" unless the driver crashed. */
+    private void checkDriver() {
+        File rep = DriverCheck.report(this);
+        rep.delete();
+        checking = true;
+        say(R.string.drvcheck_busy);
+        startService(new Intent(this, DriverCheck.class));
+        new Thread(() -> {
+            String all = "";
+            long last = System.currentTimeMillis(), size = -1;
+            while (!all.contains("\nRESULT: ") && System.currentTimeMillis() - last < 25000L) {
+                android.os.SystemClock.sleep(400);
+                if (rep.length() != size) { size = rep.length(); last = System.currentTimeMillis(); }
+                StringBuilder sb = new StringBuilder();
+                appendTailFiltered(sb, rep, 512L * 1024L, "driver-check");
+                all = sb.toString();
+            }
+            int at = all.indexOf("\nRESULT: ");
+            String end;
+            if (at >= 0) end = all.substring(at + 9).trim();
+            else {
+                String[] lines = all.trim().split("\n");
+                end = getString(R.string.drvcheck_stopped, lines[lines.length - 1].trim());
+            }
+            StringBuilder no = new StringBuilder();
+            for (String line : all.split("\n")) if (line.contains("<-")) no.append(line.replaceAll("\\s+NO\\s+<-", ":").trim()).append('\n');
+            ui.post(() -> {
+                checking = false;
+                if (isFinishing()) return;
+                showOptions();
+                new AlertDialog.Builder(this).setTitle(R.string.opt_drvcheck).setMessage(end + (no.length() > 0 ? "\n\n" + no : ""))
+                        .setPositiveButton(R.string.opt_log_export, (d, w) -> exportRuntimeLog()).setNegativeButton(R.string.btn_close, null).show();
+            });
+        }, "driver-check-wait").start();
+    }
+
+    /** Logs are for posting in public: no Steam account in them (the number, or the 64-bit ID in either base). */
+    private String scrub(String s) {
+        s = s.replaceAll("7656119[0-9]{10}", "<steam id>").replaceAll("(?i)(0x)?0?1100001[0-9a-f]{8}\\b", "<steam id>");
+        for (String id : saveSets(this)) if (id.length() >= 5 && id.matches("[0-9]+")) s = s.replace(id, "<steam account>");
+        return s;
+    }
+
+    /** How the last runs of the app's processes ended, as Android saw it: crashes, out of memory, not responding. */
+    private void appendExits(StringBuilder sb) {
+        if (Build.VERSION.SDK_INT < 30) return;
+        sb.append("\n=== how earlier runs ended ===\n");
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            java.text.SimpleDateFormat day = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
+            for (android.app.ApplicationExitInfo x : am.getHistoricalProcessExitReasons(null, 0, 12))
+                sb.append(day.format(new java.util.Date(x.getTimestamp()))).append(' ').append(x.getProcessName())
+                  .append(": reason ").append(x.getReason()).append(", status ").append(x.getStatus())
+                  .append(", memory ").append(x.getRss() / 1024).append(" MB, ").append(x.getDescription()).append('\n');
+        } catch (Exception e) { sb.append("(unavailable: ").append(e.getMessage()).append(")\n"); }
+    }
+
     private String buildExportLog() {
         StringBuilder sb = new StringBuilder(65536);
         appendDiagnosticHeader(sb);
         File u = userDir(this);
-        sb.append("\n=== runtime.log ===\n");
-        appendTailFiltered(sb, new File(u, "runtime.log"), 2L * 1024L * 1024L, "export-log");
+        android.app.ActivityManager.MemoryInfo mem = new android.app.ActivityManager.MemoryInfo();
+        ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mem);
+        sb.append("Memory: ").append(mem.totalMem >> 20).append(" MB, free ").append(mem.availMem >> 20).append(" MB\n");
+        appendExits(sb);
+        for (String n : new String[] { "driver_report.txt", "driver_check.log", "driver_check_vkd3d.log", "vkd3d.log", "runtime.log", "runtime.prev.log" }) {
+            sb.append("\n=== ").append(n).append(" ===\n");
+            appendTailFiltered(sb, new File(u, n), n.startsWith("runtime") ? 2L * 1024L * 1024L : 512L * 1024L, "export-log");
+        }
 
         File errFile = new File(u, "stderr.log");
         if (errFile.isFile() && errFile.length() > 0L) {
@@ -527,12 +595,12 @@ public class Launcher extends Activity {
 
         sb.append("\n=== logcat (recent process lines) ===\n");
         try {
-            Process proc = new ProcessBuilder("logcat", "-d", "-t", "200", "--pid=" + android.os.Process.myPid())
+            Process proc = new ProcessBuilder("logcat", "-d", "-t", "1500")
                     .redirectErrorStream(true).start();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 int totalChars = 0;
-                while ((line = br.readLine()) != null && totalChars < 65536) {
+                while ((line = br.readLine()) != null && totalChars < 262144) {
                     sb.append(line).append('\n');
                     totalChars += line.length() + 1;
                 }
@@ -541,7 +609,7 @@ public class Launcher extends Activity {
         } catch (Exception e) {
             sb.append("(logcat unavailable: ").append(e.getMessage()).append(")\n");
         }
-        return sb.toString();
+        return scrub(sb.toString());
     }
 
     private void exportRuntimeLog() {
@@ -549,7 +617,7 @@ public class Launcher extends Activity {
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("text/plain");
-        i.putExtra(Intent.EXTRA_TITLE, "wd-log-" + ts + ".txt");
+        i.putExtra(Intent.EXTRA_TITLE, "death-stranding-log-" + ts + ".txt");
         try {
             startActivityForResult(i, EXPORT_LOG);
         } catch (Exception e) {
@@ -1017,6 +1085,7 @@ public class Launcher extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (login != null) login.setFront(true);
         if (land == null) return;
         if (importer == null && !busy) refresh();
         showOptions();
@@ -1026,6 +1095,7 @@ public class Launcher extends Activity {
 
     @Override protected void onPause() {
         super.onPause();
+        if (login != null) login.setFront(false);
         ui.removeCallbacks(recompileTick);
     }
 

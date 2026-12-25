@@ -46,12 +46,22 @@ final class SteamLogin {
     private final Listener to;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean stopped;
+    /** Android cuts a background app off the network, and the player is in the Steam app to approve the code. */
+    private volatile boolean front = true;
+    private final Object wake = new Object();
     private int result;
 
     SteamLogin(Context c, Listener l) { app = c.getApplicationContext(); to = l; }
 
     void start() { new Thread(this::run, "steam-login").start(); }
-    void stop() { stopped = true; }
+    void stop() { stopped = true; synchronized (wake) { wake.notifyAll(); } }
+
+    /** The launcher came to the front (asks Steam at once) or left it. */
+    void setFront(boolean on) { front = on; if (on) synchronized (wake) { wake.notifyAll(); } }
+
+    private void pause(long ms) {
+        synchronized (wake) { try { if (!stopped) wake.wait(ms); } catch (InterruptedException e) { stopped = true; } }
+    }
 
     private void tell(Runnable r) { ui.post(() -> { if (!stopped) r.run(); }); }
 
@@ -81,6 +91,7 @@ final class SteamLogin {
         long end = System.currentTimeMillis() + GIVE_UP_MS;
         String name = "Death Stranding launcher, " + Build.MODEL;
         while (!stopped && System.currentTimeMillis() < end) {
+            if (!front) { pause(1000); continue; }
             JSONObject s = post("BeginAuthSessionViaQR", null, new JSONObject().put("device_friendly_name", name).put("platform_type", 3)
                     .put("device_details", new JSONObject().put("device_friendly_name", name).put("platform_type", 3)).put("website_id", "Mobile"));
             String client = s.getString("client_id"), request = s.getString("request_id"), url = s.getString("challenge_url");
@@ -88,14 +99,15 @@ final class SteamLogin {
             long every = Math.max(1000, Math.min(15000, (long) (s.optDouble("interval", 5) * 1000)));
             int missed = 0;
             while (!stopped && System.currentTimeMillis() < end) {
-                android.os.SystemClock.sleep(every);
+                pause(every);
                 if (stopped) break;
                 JSONObject p;
                 try {
                     p = post("PollAuthSessionStatus", null, new JSONObject().put("client_id", client).put("request_id", request));
                     missed = 0;
                 } catch (IOException e) {
-                    if (++missed > 5) throw e;
+                    if (!front) missed = 0;
+                    else if (++missed > 5) throw e;
                     continue;
                 }
                 if (!p.optString("refresh_token").isEmpty()) return p;

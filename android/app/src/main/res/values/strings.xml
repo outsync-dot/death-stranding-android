@@ -166,6 +166,11 @@
     <string name="opt_cache">Code and shader cache</string>
     <string name="opt_log">Runtime log</string>
     <string name="opt_log_note">For reporting problems</string>
+    <string name="opt_drvcheck">Check graphics driver</string>
+    <string name="opt_drvcheck_note">Shows if the game can start on it. Works without the game files.</string>
+    <string name="drvcheck_busy">Checking the graphics driver…</string>
+    <string name="drvcheck_stopped">The driver crashed or stopped answering. Last step: %1$s</string>
+    <string name="opt_log_export_note">One text file to send with a report. Your Steam ID is taken out.</string>
     <string name="opt_log_export">Export log</string>
     <string name="opt_folders">Folders</string>
     <string name="opt_folders_note">Where the game, saves and settings are</string>

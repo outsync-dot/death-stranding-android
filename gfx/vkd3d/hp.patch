@@ -1,0 +1,2759 @@
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -27,6 +27,18 @@
+ #ifdef VKD3D_ENABLE_RENDERDOC
+ #include "vkd3d_renderdoc.h"
+ #endif
++
++/* hp: frame recorder (runtime, zzz_ds_compat.c; live tr=1) */
++extern volatile int hp_trace_on;
++void hp_trace(int kind, uint64_t a, uint64_t b);
++
++/* hp: a frame goes to the GPU in pieces of at least this many command lists, two pieces in line at a time, so short work from
++ * the game's other queues (all share one hardware queue here, without preemption) does not wait for the whole frame. 0: off.
++ * vkd3d's own staggered submission is off with suspended render passes; HP_CUT_OK in cmd_cost marks the command buffers after
++ * which no render pass is suspended. */
++int hp_frame_cut = 4;
++#define HP_CUT_OK 0x80000000u
++#define HP_TR(k, a, b) do { if (__builtin_expect(hp_trace_on, 0)) hp_trace(k, (uint64_t)(uintptr_t)(a), (uint64_t)(b)); } while (0)
+ 
+ static HRESULT d3d12_fence_signal(struct d3d12_fence *fence, struct vkd3d_fence_worker *worker, uint64_t value);
+ static void d3d12_command_queue_add_submission(struct d3d12_command_queue *queue,
+@@ -969,6 +981,7 @@
+     bool signal_null_event_cond = false;
+     unsigned int i, j;
+ 
++    HP_TR('F', &fence->ID3D12Fence_iface, fence->virtual_value);
+     for (i = 0, j = 0; i < fence->event_count; ++i)
+     {
+         struct vkd3d_waiting_event *current = &fence->events[i];
+@@ -1493,6 +1506,7 @@
+     struct d3d12_fence *fence = impl_from_ID3D12Fence1(iface);
+ 
+     TRACE("iface %p, value %#"PRIx64", event %p.\n", iface, value, event);
++    HP_TR('E', iface, value);
+ 
+     return d3d12_fence_set_event_on_completion(fence, value, event);
+ }
+@@ -7272,6 +7286,7 @@
+         return E_FAIL;
+     }
+ 
++    list->hp_exec_count = 0;
+     if (SUCCEEDED(hr = d3d12_command_allocator_allocate_command_buffer(allocator_impl, list)))
+     {
+         list->allocator = allocator_impl;
+@@ -7631,11 +7646,21 @@
+         return false;
+     }
+ 
++    /* hp: marks the PSO as in use and rebuilds it if it was unloaded while idle. */
++    hp_pso_touch(list->state);
++
+     /* Try to grab the pipeline we compiled ahead of time. If we cannot do so, fall back. */
+     if (!(vk_pipeline = d3d12_pipeline_state_get_pipeline(list->state,
+             &list->dynamic_state, list->dsv.format, &new_active_flags)))
+     {
+-        if (!(vk_pipeline = d3d12_pipeline_state_get_or_create_pipeline(list->state,
++        /* hp: an unload racing this bind may have briefly cleared the pipeline; it puts it back. */
++        if (list->state->hp_slot)
++        {
++            hp_pso_touch(list->state);
++            vk_pipeline = d3d12_pipeline_state_get_pipeline(list->state,
++                    &list->dynamic_state, list->dsv.format, &new_active_flags);
++        }
++        if (!vk_pipeline && !(vk_pipeline = d3d12_pipeline_state_get_or_create_pipeline(list->state,
+                 &list->dynamic_state, list->dsv.format, &new_active_flags)))
+             return false;
+     }
+@@ -15121,7 +15146,10 @@
+         }
+         else
+         {
+-            WARN("Invalid VA lookup.\n");
++            static unsigned int hp_n;
++            if (hp_n++ < 200)
++                ERR("hp: IB VA lookup failed: va %#"PRIx64" size %#x fmt %#x\n",
++                        (uint64_t)view->BufferLocation, view->SizeInBytes, view->Format);
+             list->index_buffer.buffer = VK_NULL_HANDLE;
+         }
+     }
+@@ -15178,7 +15206,12 @@
+             else
+             {
+                 invalid_va = true;
+-                FIXME("Attempting to bind a VBO VA that does not exist, binding NULL VA ...\n");
++                {
++                    static unsigned int hp_n;
++                    if (hp_n++ < 200)
++                        ERR("hp: VB VA lookup failed: slot %u va %#"PRIx64" size %#x stride %u\n",
++                                start_slot + i, (uint64_t)views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes);
++                }
+             }
+         }
+         else
+@@ -24063,6 +24096,14 @@
+     return id;
+ }
+ 
++static uint64_t hp_cmdlist_execs, hp_cmdlist_replays;
++extern uint64_t hp_pso_code_bytes;
++void hp_cmdlist_stats(uint64_t *execs, uint64_t *replays, uint64_t *code_bytes)
++{
++    *execs = __atomic_load_n(&hp_cmdlist_execs, __ATOMIC_RELAXED);
++    *replays = __atomic_load_n(&hp_cmdlist_replays, __ATOMIC_RELAXED);
++    *code_bytes = __atomic_load_n(&hp_pso_code_bytes, __ATOMIC_RELAXED);
++}
+ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQueue *iface,
+         UINT command_list_count, ID3D12CommandList * const *command_lists)
+ {
+@@ -24086,11 +24127,25 @@
+     unsigned int i;
+     HRESULT hr;
+ 
++    HP_TR('X', iface, command_list_count);
+     TRACE("iface %p, command_list_count %u, command_lists %p.\n",
+             iface, command_list_count, command_lists);
+ 
+     if (!command_list_count)
+         return;
++
++    for (i = 0; i < command_list_count; i++)
++    {
++        struct d3d12_command_list *hl = unsafe_impl_from_ID3D12CommandList(command_lists[i]);
++        __atomic_add_fetch(&hp_cmdlist_execs, 1, __ATOMIC_RELAXED);
++        if (hl && ++hl->hp_exec_count >= 2)
++        {
++            /* Unloading idle pipelines is only safe if recorded lists are never replayed. */
++            if (!__atomic_fetch_add(&hp_cmdlist_replays, 1, __ATOMIC_RELAXED))
++                hp_pso_disable();
++        }
++    }
++    hp_pso_sweep();
+ 
+     if (FAILED(hr = vkd3d_memory_transfer_queue_flush(&command_queue->device->memory_transfers)))
+     {
+@@ -24356,6 +24411,7 @@
+ 
+         if (need_suspend_fixup || !cmd_list->cmd.suspend_resume.suspend.vk_fixup_cmd_buffer)
+         {
++            const bool hp_can_cut = command_queue->device->workarounds.tiler_suspend_resume;
+             struct d3d12_command_list *sub_cmd_list;
+             unsigned int sub_i;
+ 
+@@ -24377,6 +24433,8 @@
+             }
+ 
+             fixup_sink_begin_index = UINT32_MAX;
++            if (hp_can_cut && cmd_submit_count)
++                cmd_cost[cmd_submit_count - 1] |= HP_CUT_OK;
+         }
+         else if (fixup_sink_begin_index == UINT32_MAX)
+         {
+@@ -24489,6 +24547,8 @@
+     struct d3d12_command_queue_submission sub;
+ 
+     TRACE("iface %p, fence %p, value %#"PRIx64".\n", iface, fence_iface, value);
++    HP_TR('q', iface, fence_iface);
++    HP_TR('S', fence_iface, value);
+ 
+     d3d12_fence_iface_inc_ref((d3d12_fence_iface *)fence_iface);
+ 
+@@ -24507,6 +24567,8 @@
+     uint64_t ticket = 0;
+ 
+     TRACE("iface %p, fence %p, value %#"PRIx64".\n", iface, fence_iface, value);
++    HP_TR('q', iface, fence_iface);
++    HP_TR('Q', fence_iface, value);
+ 
+     d3d12_fence_iface_inc_ref((d3d12_fence_iface *)fence_iface);
+ 
+@@ -25666,6 +25728,134 @@
+     return ret;
+ }
+ 
++/* hp: HP_GPU_PROF=1 measures how long each Vulkan queue works and how long it sits idle waiting for the
++ * CPU to submit. One thread per queue waits for every submission's timeline value in order: the queue is
++ * busy from max(submitted, previous one completed) until completed, and idle in the gaps between. */
++#define HP_GP_QUEUES 4
++#define HP_GP_RING 4096
++struct hp_gp_queue
++{
++    struct d3d12_device *device;
++    struct vkd3d_queue *queue;
++    uint64_t value[HP_GP_RING], submitted[HP_GP_RING];
++    uint32_t head, tail; /* head: producer, under the queue lock; tail: consumer thread */
++    uint32_t dropped;
++};
++static struct hp_gp_queue hp_gp[HP_GP_QUEUES];
++extern void w64_log(const char *fmt, ...) __attribute__((weak, format(printf, 1, 2)));
++extern unsigned long hp_present_count(void) __attribute__((weak));
++
++static uint64_t hp_gp_now(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++static void *hp_gp_thread(void *arg)
++{
++    struct hp_gp_queue *q = arg;
++    const struct vkd3d_vk_device_procs *vk_procs = &q->device->vk_procs;
++    uint64_t prev_done = 0, busy = 0, idle = 0, lag = 0, n = 0, gaps = 0, t0 = hp_gp_now();
++    unsigned long f0 = hp_present_count ? hp_present_count() : 0;
++
++    for (;;)
++    {
++        uint32_t tail = q->tail;
++        uint64_t sub, now, start;
++        VkSemaphoreWaitInfo wait;
++
++        if (tail == __atomic_load_n(&q->head, __ATOMIC_ACQUIRE))
++        {
++            struct timespec ts = { 0, 200000 };
++            nanosleep(&ts, NULL);
++        }
++        else
++        {
++            sub = q->submitted[tail % HP_GP_RING];
++            memset(&wait, 0, sizeof(wait));
++            wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++            wait.semaphoreCount = 1;
++            wait.pSemaphores = &q->queue->submission_timeline;
++            wait.pValues = &q->value[tail % HP_GP_RING];
++            if (VK_CALL(vkWaitSemaphores(q->device->vk_device, &wait, UINT64_MAX)) != VK_SUCCESS)
++                return NULL;
++            now = hp_gp_now();
++            __atomic_store_n(&q->tail, tail + 1, __ATOMIC_RELEASE);
++            start = sub;
++            if (prev_done && sub > prev_done)
++            {
++                idle += sub - prev_done;
++                gaps++;
++            }
++            else if (prev_done)
++                start = prev_done;
++            if (now > start)
++                busy += now - start;
++            lag += now - sub;
++            n++;
++            prev_done = now;
++        }
++
++        now = hp_gp_now();
++        if (now - t0 >= 5000000000ull)
++        {
++            unsigned long f1 = hp_present_count ? hp_present_count() : 0;
++            double fr = f1 > f0 ? (double)(f1 - f0) : 1.0;
++            if (n && w64_log)
++                w64_log("[gpuprof] queue family %u.%u: %.1f fps | per frame: busy %.1f ms, idle waiting for work %.1f ms in %.1f gaps, %.1f submits | submit to done %.1f ms avg | dropped %u",
++                        q->queue->vk_family_index, q->queue->vk_queue_index, fr * 1e9 / (double)(now - t0),
++                        busy / 1e6 / fr, idle / 1e6 / fr, gaps / fr, n / fr, lag / 1e6 / n, q->dropped);
++            busy = idle = lag = n = gaps = 0;
++            t0 = now;
++            f0 = f1;
++        }
++    }
++}
++
++/* Called with the Vulkan queue held, right after a successful submit. */
++static void hp_gp_submitted(struct d3d12_device *device, struct vkd3d_queue *queue, uint64_t submitted)
++{
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    static int on = -1;
++    struct hp_gp_queue *q = NULL;
++    unsigned int i;
++
++    if (on < 0)
++    {
++        const char *e = getenv("HP_GPU_PROF");
++        on = e && *e == '1';
++    }
++    if (!on)
++        return;
++    pthread_mutex_lock(&lock);
++    for (i = 0; i < HP_GP_QUEUES && !q; i++)
++    {
++        if (hp_gp[i].queue == queue)
++            q = &hp_gp[i];
++        else if (!hp_gp[i].queue)
++        {
++            pthread_t th;
++            q = &hp_gp[i];
++            q->device = device;
++            q->queue = queue;
++            if (pthread_create(&th, NULL, hp_gp_thread, q) == 0)
++                pthread_detach(th);
++        }
++    }
++    pthread_mutex_unlock(&lock);
++    if (!q)
++        return;
++    if (q->head - __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) >= HP_GP_RING)
++    {
++        q->dropped++;
++        return;
++    }
++    q->value[q->head % HP_GP_RING] = queue->submission_timeline_count;
++    q->submitted[q->head % HP_GP_RING] = submitted;
++    __atomic_store_n(&q->head, q->head + 1, __ATOMIC_RELEASE);
++}
++
+ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queue,
+         const struct d3d12_command_queue_submission_execute *exec,
+         VkCommandBufferSubmitInfo *transition_cmd,
+@@ -25680,6 +25870,7 @@
+     VkSemaphoreSubmitInfo signal_semaphore_infos[2];
+     VkSemaphoreSubmitInfo *binary_semaphore_info;
+     bool stagger_submissions, is_first, is_last;
++    unsigned int hp_cut, hp_lists;
+     VkSemaphoreSubmitInfo wait_semaphore_info;
+     uint32_t cmd_index, cmd_count, total_cost;
+     struct vkd3d_fence_wait_info fence_info;
+@@ -25698,6 +25889,9 @@
+           command_queue, exec->cmd_count, exec->cmd);
+ 
+     stagger_submissions = d3d12_command_queue_needs_staggered_submissions(command_queue);
++    hp_cut = 0;
++    if (command_queue->device->workarounds.tiler_suspend_resume && command_queue->desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
++        hp_cut = max(hp_frame_cut, 0);
+ 
+     if (!(vk_queue = vkd3d_queue_acquire(vkd3d_queue)))
+     {
+@@ -25823,6 +26017,21 @@
+             if (total_cost < VKD3D_COMMAND_COST_MERGE_THRESHOLD)
+                 cmd_count = exec->cmd_count - cmd_index;
+         }
++        else if (hp_cut)
++        {
++            /* Up to the next safe cut after hp_cut lists; a rest smaller than that goes along. */
++            unsigned int hp_end = 0;
++            hp_lists = 0;
++            for (cmd_count = 0; cmd_index + cmd_count < exec->cmd_count; cmd_count++)
++            {
++                if (exec->cmd[cmd_index + cmd_count].deviceMask & VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE)
++                    break;
++                if ((exec->cmd_cost[cmd_index + cmd_count] & HP_CUT_OK) && ++hp_lists == hp_cut)
++                    hp_end = cmd_count + 1;
++            }
++            if (hp_end && hp_lists >= 2 * hp_cut)
++                cmd_count = hp_end;
++        }
+         else
+         {
+             /* Submit everything at once, until we hit a fallback queue submission. Pick that up next iteration. */
+@@ -25919,6 +26128,9 @@
+         {
+             ERR("Failed to submit queue(s), vr %d.\n", vr);
+         }
++        else
++            hp_gp_submitted(command_queue->device, vkd3d_queue, hp_gp_now());
++        HP_TR('C', cmd_count, signal_semaphore_infos[0].value);
+ 
+         if (is_first)
+             d3d12_command_queue_finalize_waits(command_queue, vr);
+@@ -25937,7 +26149,7 @@
+         memset(submit_desc, 0, sizeof(submit_desc));
+         num_submits = 0;
+ 
+-        if (stagger_submissions)
++        if (stagger_submissions || (hp_cut && !(is_first && is_last)))
+         {
+             vkd3d_queue_release(vkd3d_queue);
+ 
+@@ -26559,11 +26771,14 @@
+     for (;;)
+     {
+         pthread_mutex_lock(&queue->queue_lock);
++        vkd3d_atomic_uint32_store_explicit(&queue->hp_phase, 0, vkd3d_memory_order_relaxed);
+         while (queue->submissions_count == 0)
+             pthread_cond_wait(&queue->queue_cond, &queue->queue_lock);
+ 
+         queue->submissions_count--;
+         submission = queue->submissions[0];
++        vkd3d_atomic_uint32_store_explicit(&queue->hp_phase, submission.type == VKD3D_SUBMISSION_WAIT ? 1 :
++                submission.type == VKD3D_SUBMISSION_QUEUE_USING_CALLBACK ? 3 : 2, vkd3d_memory_order_relaxed);
+         memmove(queue->submissions, queue->submissions + 1, queue->submissions_count * sizeof(submission));
+         pthread_mutex_unlock(&queue->queue_lock);
+ 
+@@ -26607,6 +26822,7 @@
+ 
+         case VKD3D_SUBMISSION_EXECUTE:
+             VKD3D_REGION_BEGIN(queue_execute);
++            HP_TR('s', &queue->ID3D12CommandQueue_iface, 0);
+             cookie = vkd3d_queue_timeline_trace_register_generic_region(&queue->device->queue_timeline_trace, "EXECUTE");
+ 
+             memset(&transition_cmd, 0, sizeof(transition_cmd));
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -98,6 +98,16 @@
+     VK_EXTENSION(KHR_DEVICE_ADDRESS_COMMANDS, KHR_device_address_commands),
+     VK_EXTENSION_DISABLE_COND(KHR_OPACITY_MICROMAP, KHR_opacity_micromap, VKD3D_CONFIG_FLAG_STATIC(NO_DXR)),
+     VK_EXTENSION(KHR_SHADER_UNTYPED_POINTERS, KHR_shader_untyped_pointers),
++#ifdef __ANDROID__
++    /* hp: frame generation (swapchain.c) imports AHardwareBuffers shared with libbloodframe. */
++    {"VK_ANDROID_external_memory_android_hardware_buffer",
++            offsetof(struct vkd3d_vulkan_info, ANDROID_external_memory_android_hardware_buffer),
++            VKD3D_CONFIG_FLAGS_NONE, VKD3D_CONFIG_FLAGS_NONE},
++    {"VK_EXT_queue_family_foreign", offsetof(struct vkd3d_vulkan_info, EXT_queue_family_foreign),
++            VKD3D_CONFIG_FLAGS_NONE, VKD3D_CONFIG_FLAGS_NONE},
++    {"VK_KHR_external_semaphore_fd", offsetof(struct vkd3d_vulkan_info, KHR_external_semaphore_fd),
++            VKD3D_CONFIG_FLAGS_NONE, VKD3D_CONFIG_FLAGS_NONE},
++#endif
+ #ifdef _WIN32
+     VK_EXTENSION(KHR_EXTERNAL_MEMORY_WIN32, KHR_external_memory_win32),
+     VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_WIN32, KHR_external_semaphore_win32),
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -73,9 +73,56 @@
+     return refcount;
+ }
+ 
++/* hp: how full the game's buffer-only heaps are, by heap type (1 DEFAULT, 2 UPLOAD, 3 READBACK):
++ * total size, sum of high-water marks, and bytes of placed buffers alive. */
++static uint64_t hp_occ_size[4], hp_occ_hwm[4], hp_occ_live[4], hp_occ_count[4];
++void hp_heap_occupancy(uint64_t *out /* [4][4]: size, hwm, live, count */)
++{
++    unsigned int i;
++    for (i = 0; i < 4; i++)
++    {
++        out[i * 4 + 0] = __atomic_load_n(&hp_occ_size[i], __ATOMIC_RELAXED);
++        out[i * 4 + 1] = __atomic_load_n(&hp_occ_hwm[i], __ATOMIC_RELAXED);
++        out[i * 4 + 2] = __atomic_load_n(&hp_occ_live[i], __ATOMIC_RELAXED);
++        out[i * 4 + 3] = __atomic_load_n(&hp_occ_count[i], __ATOMIC_RELAXED);
++    }
++}
++
++void hp_heap_placed(struct d3d12_heap *heap, uint64_t offset, uint64_t size, int add)
++{
++    uint64_t end = offset + size, old;
++    unsigned int k = heap->hp_kind;
++
++    if (!k || k > 3)
++        return;
++    if (add)
++    {
++        __atomic_add_fetch(&heap->hp_live, size, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&hp_occ_live[k], size, __ATOMIC_RELAXED);
++        old = __atomic_load_n(&heap->hp_hwm, __ATOMIC_RELAXED);
++        while (end > old && !__atomic_compare_exchange_n(&heap->hp_hwm, &old, end, false,
++                __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++            ;
++        if (end > old)
++            __atomic_add_fetch(&hp_occ_hwm[k], end - old, __ATOMIC_RELAXED);
++    }
++    else
++    {
++        __atomic_sub_fetch(&heap->hp_live, size, __ATOMIC_RELAXED);
++        __atomic_sub_fetch(&hp_occ_live[k], size, __ATOMIC_RELAXED);
++    }
++}
++
+ static void d3d12_heap_destroy(struct d3d12_heap *heap)
+ {
+     TRACE("Destroying heap %p.\n", heap);
++
++    if (heap->hp_kind && heap->hp_kind <= 3)
++    {
++        __atomic_sub_fetch(&hp_occ_size[heap->hp_kind], heap->desc.SizeInBytes, __ATOMIC_RELAXED);
++        __atomic_sub_fetch(&hp_occ_hwm[heap->hp_kind], heap->hp_hwm, __ATOMIC_RELAXED);
++        __atomic_sub_fetch(&hp_occ_count[heap->hp_kind], 1, __ATOMIC_RELAXED);
++    }
+ 
+     d3d_destruction_notifier_free(&heap->destruction_notifier);
+ 
+@@ -378,8 +425,23 @@
+     alloc_info.vk_memory_priority = heap->priority.residency_count ?
+         vkd3d_convert_to_vk_prio(heap->priority.d3d12priority) : 0.f;
+ 
+-    if (FAILED(hr = vkd3d_allocate_heap_memory(device,
+-            &device->memory_allocator, &alloc_info, &heap->allocation)))
++    {
++        D3D12_HEAP_FLAGS f = heap->desc.Flags & (D3D12_HEAP_FLAG_DENY_BUFFERS |
++                D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES);
++        hp_mem_tag = f == D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS ? HP_TAG_HEAP_BUF
++                : f == D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES ? HP_TAG_HEAP_TEX
++                : f == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES ? HP_TAG_HEAP_RTDS : HP_TAG_HEAP_MIXED;
++    }
++    hr = vkd3d_allocate_heap_memory(device, &device->memory_allocator, &alloc_info, &heap->allocation);
++    if (SUCCEEDED(hr) && hp_mem_tag == HP_TAG_HEAP_BUF && heap->desc.Properties.Type >= D3D12_HEAP_TYPE_DEFAULT &&
++            heap->desc.Properties.Type <= D3D12_HEAP_TYPE_READBACK)
++    {
++        heap->hp_kind = heap->desc.Properties.Type;
++        __atomic_add_fetch(&hp_occ_size[heap->hp_kind], heap->desc.SizeInBytes, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&hp_occ_count[heap->hp_kind], 1, __ATOMIC_RELAXED);
++    }
++    hp_mem_tag = 0;
++    if (FAILED(hr))
+     {
+         vkd3d_private_store_destroy(&heap->private_store);
+         return hr;
+@@ -412,6 +474,10 @@
+     if (!(object = vkd3d_malloc(sizeof(*object))))
+         return E_OUTOFMEMORY;
+ 
++    if (desc->SizeInBytes >= (8u << 20))
++        ERR("hp: CreateHeap %"PRIu64" MB type %u cpu %u pool %u flags %#x\n", (uint64_t)desc->SizeInBytes >> 20,
++                desc->Properties.Type, desc->Properties.CPUPageProperty, desc->Properties.MemoryPoolPreference, desc->Flags);
++
+     if (FAILED(hr = d3d12_heap_init(object, device, desc, host_address)))
+     {
+         vkd3d_free(object);
+--- a/libs/vkd3d/memory.c
++++ b/libs/vkd3d/memory.c
+@@ -897,6 +897,45 @@
+     }
+ }
+ 
++__thread int hp_mem_tag;
++
++/* hp: live Vulkan device memory by what it is for (hp_mem_tag) and by memory type. Logs every
++ * allocation >= 64 MB, and a full breakdown each time the total moves 128 MB from the last one. */
++static uint64_t hp_vkd3d_live;
++uint64_t hp_vkd3d_live_bytes(void) { return __atomic_load_n(&hp_vkd3d_live, __ATOMIC_RELAXED); }
++static void hp_mem_track(int alloc, uint64_t size, uint32_t type, uint32_t tag)
++{
++    static const char *names[HP_TAG_COUNT] = { "other", "heapBuf", "heapTex", "heapRTDS", "heapMixed",
++            "commitRTDS", "commitTex", "commitBuf", "descHeap", "internal" };
++    static uint64_t live[32], tlive[HP_TAG_COUNT], tcnt[HP_TAG_COUNT], last_report;
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    uint64_t total = 0;
++    unsigned int i;
++    if (tag >= HP_TAG_COUNT) tag = HP_TAG_OTHER;
++    pthread_mutex_lock(&mu);
++    if (type < 32) { if (alloc) live[type] += size; else live[type] -= size; }
++    if (alloc) { tlive[tag] += size; tcnt[tag]++; } else { tlive[tag] -= size; tcnt[tag]--; }
++    for (i = 0; i < 32; i++) total += live[i];
++    __atomic_store_n(&hp_vkd3d_live, total, __ATOMIC_RELAXED);
++    if (size >= (64u << 20))
++        ERR("hp: mem %s %"PRIu64" MB %s type %u -> live %"PRIu64" MB\n",
++                alloc ? "alloc" : "free", size >> 20, names[tag], type, total >> 20);
++    if (total >= last_report + (128u << 20) || total + (128u << 20) <= last_report)
++    {
++        char buf[512];
++        int n = 0;
++        last_report = total;
++        for (i = 0; i < HP_TAG_COUNT; i++)
++            if (tcnt[i])
++                n += snprintf(buf + n, sizeof(buf) - n, " %s %"PRIu64"MB/%"PRIu64,
++                        names[i], tlive[i] >> 20, tcnt[i]);
++        { void hp_desc_heap_report(void); hp_desc_heap_report(); }
++        ERR("hp: mem live %"PRIu64" MB (t0 %"PRIu64" t1 %"PRIu64" t2 %"PRIu64") |%s\n", total >> 20,
++                live[0] >> 20, live[1] >> 20, live[2] >> 20, buf);
++    }
++    pthread_mutex_unlock(&mu);
++}
++
+ void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_device_memory_allocation *allocation)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+@@ -910,6 +949,7 @@
+     }
+ 
+     VK_CALL(vkFreeMemory(device->vk_device, allocation->vk_memory, NULL));
++    hp_mem_track(0, allocation->size, allocation->vk_memory_type, allocation->hp_tag);
+     rebar_budget = !!(device->memory_info.rebar_budget_mask & (1u << allocation->vk_memory_type));
+ 
+     if (rebar_budget || VKD3D_CONFIG_FLAG_IS_SET(LOG_MEMORY_BUDGET))
+@@ -1103,6 +1143,7 @@
+ 
+     if (vr == VK_SUCCESS)
+     {
++        hp_mem_track(1, allocate_info.allocationSize, allocate_info.memoryTypeIndex, hp_mem_tag);
+         vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
+                 VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_VK_ALLOCATE_MEMORY, allocate_info.allocationSize);
+     }
+@@ -1157,6 +1198,7 @@
+ 
+     allocation->vk_memory_type = allocate_info.memoryTypeIndex;
+     allocation->size = size;
++    allocation->hp_tag = (uint32_t)hp_mem_tag;
+     return S_OK;
+ }
+ 
+@@ -2316,6 +2358,47 @@
+     struct vkd3d_allocate_memory_info alloc_info;
+     HRESULT hr;
+ 
++    /* hp: Decima reserves its texture streaming pool as several 256 MB DEFAULT heaps that only
++     * hold sampled textures (DENY_BUFFERS | DENY_RT_DS_TEXTURES) and are mostly empty. On a phone
++     * with shared memory that pushed the game past 3.5 GB of GPU memory and into swap. Back such
++     * heaps with nothing (vkd3d's deferred heap): each placed texture then gets its own memory.
++     * HP_DEFER_TEX_HEAPS=0 turns this off. */
++    {
++        static int defer = -1;
++        if (defer < 0)
++        {
++            const char *e = getenv("HP_DEFER_TEX_HEAPS");
++#ifdef __ANDROID__
++            defer = !(e && *e == '0');
++#else
++            defer = e && *e == '1';
++#endif
++        }
++        if (defer && info->heap_desc.Properties.Type == D3D12_HEAP_TYPE_DEFAULT &&
++                (info->heap_desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) &&
++                (info->heap_desc.Flags & D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES) &&
++                info->heap_desc.SizeInBytes >= (64u << 20))
++        {
++            /* HP_TEX_HEAP_MAX=N: refuse texture heaps past the Nth (the game's pool then stops growing) */
++            static int max_heaps = -2, made;
++            if (max_heaps == -2)
++            {
++                const char *m = getenv("HP_TEX_HEAP_MAX");
++                max_heaps = m && *m ? atoi(m) : -1;
++            }
++            if (max_heaps >= 0 && made >= max_heaps)
++            {
++                ERR("hp: refusing texture heap %d (%"PRIu64" MB), limit %d\n", made + 1,
++                        (uint64_t)info->heap_desc.SizeInBytes >> 20, max_heaps);
++                return E_OUTOFMEMORY;
++            }
++            made++;
++            ERR("hp: deferring %"PRIu64" MB texture heap\n", (uint64_t)info->heap_desc.SizeInBytes >> 20);
++            memset(allocation, 0, sizeof(*allocation));
++            return S_OK;
++        }
++    }
++
+     memset(&alloc_info, 0, sizeof(alloc_info));
+     alloc_info.memory_requirements.memoryTypeBits = ~0u;
+     alloc_info.memory_requirements.alignment = info->heap_desc.Alignment;
+@@ -2406,9 +2489,15 @@
+ 
+     /* Internal buffer allocations should not spuriously fail due to budget.
+      * We really want them to be allocated even if we have exceeded budget. */
+-    if (FAILED(hr = vkd3d_allocate_device_memory(device, memory_requirements.size,
+-            type_flags, memory_requirements.memoryTypeBits, &flags_info, false, allocation)))
+-        return hr;
++    {
++        int hp_saved = hp_mem_tag;
++        if (!hp_mem_tag) hp_mem_tag = HP_TAG_INTERNAL;
++        hr = vkd3d_allocate_device_memory(device, memory_requirements.size,
++                type_flags, memory_requirements.memoryTypeBits, &flags_info, false, allocation);
++        hp_mem_tag = hp_saved;
++        if (FAILED(hr))
++            return hr;
++    }
+ 
+     bind_info.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+     bind_info.pNext = NULL;
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -23,6 +23,18 @@
+ #include <math.h>
+ 
+ #include "vkd3d_private.h"
++
++/* hp: descriptor heap buffers, labelled for the device memory breakdown. */
++static HRESULT hp_alloc_desc_heap_mem(struct d3d12_device *device, VkBuffer vk_buffer,
++        VkMemoryPropertyFlags type_flags, VkMemoryAllocateFlags allocate_flags,
++        struct vkd3d_device_memory_allocation *allocation)
++{
++    HRESULT hr;
++    hp_mem_tag = HP_TAG_DESC_HEAP;
++    hr = vkd3d_allocate_internal_buffer_memory(device, vk_buffer, type_flags, allocate_flags, allocation);
++    hp_mem_tag = 0;
++    return hr;
++}
+ #include "vkd3d_d3dkmt.h"
+ #include "vkd3d_rw_spinlock.h"
+ #include "vkd3d_descriptor_debug.h"
+@@ -2614,6 +2626,11 @@
+     struct d3d12_resource *resource = impl_from_ID3D12Resource2(iface);
+ 
+     TRACE("iface %p, va #%"PRIx64"\n", iface, resource->res.va);
++    {
++        static unsigned int hp_n;
++        if (hp_n++ < 40)
++            ERR("hp: GetGPUVirtualAddress -> %#"PRIx64" (size %#"PRIx64")\n", resource->res.va, resource->res.size);
++    }
+ 
+     return resource->res.va;
+ }
+@@ -3985,6 +4002,8 @@
+ #endif
+ 
+     vkd3d_private_store_destroy(&resource->private_store);
++    if (resource->heap && resource->hp_placed_counted)
++        hp_heap_placed(resource->heap, resource->hp_placed_offset, resource->desc.Width, 0);
+     if (resource->heap)
+         d3d12_heap_decref(resource->heap);
+ 
+@@ -4294,6 +4313,12 @@
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     struct d3d12_resource *object;
+     HRESULT hr;
++
++    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? desc->Width >= (16u << 20)
++            : (uint64_t)desc->Width * desc->Height * desc->DepthOrArraySize >= (4u << 20))
++        ERR("hp: CreateCommitted dim %u %"PRIu64"x%u x%u mips %u fmt %#x heap %u flags %#x\n", desc->Dimension,
++                (uint64_t)desc->Width, desc->Height, desc->DepthOrArraySize, desc->MipLevels, desc->Format,
++                heap_properties->Type, desc->Flags);
+ 
+     if (FAILED(hr = d3d12_resource_create(device, VKD3D_RESOURCE_COMMITTED | VKD3D_RESOURCE_ALLOCATION,
+             desc, heap_properties, heap_flags, initial_state, optimized_clear_value,
+@@ -4430,7 +4455,11 @@
+                     device->device_info.properties2.properties.limits.bufferImageGranularity);
+         }
+ 
+-        if (FAILED(hr = vkd3d_allocate_memory(device, &device->memory_allocator, &allocate_info, allocation)))
++        hp_mem_tag = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
++                ? HP_TAG_COMMITTED_RTDS : HP_TAG_COMMITTED_TEX;
++        hr = vkd3d_allocate_memory(device, &device->memory_allocator, &allocate_info, allocation);
++        hp_mem_tag = 0;
++        if (FAILED(hr))
+             goto fail;
+ 
+         if ((heap_flags & D3D12_HEAP_FLAG_SHARED) && export_info.handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
+@@ -4497,8 +4526,10 @@
+             allocate_info.heap_desc.Flags &= ~D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+         }
+ 
+-        if (FAILED(hr = vkd3d_allocate_heap_memory(device,
+-                &device->memory_allocator, &allocate_info, &object->mem)))
++        hp_mem_tag = HP_TAG_COMMITTED_BUF;
++        hr = vkd3d_allocate_heap_memory(device, &device->memory_allocator, &allocate_info, &object->mem);
++        hp_mem_tag = 0;
++        if (FAILED(hr))
+             goto fail;
+ 
+         object->res.vk_buffer = object->mem.resource.vk_buffer;
+@@ -4568,7 +4599,7 @@
+ 
+     if (heap->allocation.device_allocation.vk_memory == VK_NULL_HANDLE)
+     {
+-        WARN("Placing resource on heap with no memory backing it. Falling back to committed resource.\n");
++        TRACE("Placing resource on heap with no memory backing it. Falling back to committed resource.\n");
+ 
+         if (FAILED(hr = d3d12_resource_create_committed(device, desc, &heap->desc.Properties,
+                 heap->desc.Flags & ~(D3D12_HEAP_FLAG_DENY_BUFFERS |
+@@ -4727,6 +4758,9 @@
+     {
+         object->res.vk_buffer = object->mem.resource.vk_buffer;
+         object->res.va = object->mem.resource.va;
++        object->hp_placed_offset = heap_offset;
++        hp_heap_placed(heap, heap_offset, desc->Width, 1);
++        object->hp_placed_counted = true;
+     }
+ 
+     if (vkd3d_resource_can_be_vrs(device, &heap->desc.Properties, desc))
+@@ -9282,7 +9316,7 @@
+         if (device->device_info.zero_initialize_device_memory_features.zeroInitializeDeviceMemory)
+             allocate_flags |= VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+ 
+-        if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, descriptor_heap->descriptor_buffer.vk_buffer,
++        if (FAILED(hr = hp_alloc_desc_heap_mem(device, descriptor_heap->descriptor_buffer.vk_buffer,
+                 property_flags, allocate_flags,
+                 &descriptor_heap->descriptor_buffer.device_allocation)))
+         {
+@@ -9323,6 +9357,39 @@
+     return S_OK;
+ }
+ 
++
++/* hp: how much of the game's huge shader-visible heaps is used: highest slot (256-granular) not holding
++ * the NULL payload it was cleared with. Logged with the device memory line. */
++struct hp_big_heap { const uint8_t *base; size_t stride, count; uint8_t null[256]; };
++static struct hp_big_heap hp_big_heaps[8];
++static int hp_big_heap_n;
++static void hp_desc_heap_register(const uint8_t *base, size_t stride, size_t count, const uint8_t *null)
++{
++    struct hp_big_heap *h;
++    if (hp_big_heap_n >= 8) return;
++    h = &hp_big_heaps[hp_big_heap_n];
++    h->base = base; h->stride = stride; h->count = count;
++    memcpy(h->null, null, stride);
++    __atomic_store_n(&hp_big_heap_n, hp_big_heap_n + 1, __ATOMIC_RELEASE);
++}
++void hp_desc_heap_report(void)
++{
++    int i, n = __atomic_load_n(&hp_big_heap_n, __ATOMIC_ACQUIRE);
++    for (i = 0; i < n; i++)
++    {
++        const struct hp_big_heap *h = &hp_big_heaps[i];
++        size_t k, top = 0, used = 0;
++        for (k = h->count; k-- > 0; )
++            if (!(k & 255) || k == h->count - 1)
++            {
++                if (memcmp(h->base + k * h->stride, h->null, h->stride)) { top = k + 1; break; }
++            }
++        for (k = 0; k < top; k += 256)
++            if (memcmp(h->base + k * h->stride, h->null, h->stride)) used++;
++        ERR("hp: big heap %d: highest used slot ~%zu of %zu (%zu of %zu sampled blocks in use)\n", i, top, h->count,
++                used, (top + 255) / 256);
++    }
++}
+ static HRESULT d3d12_descriptor_heap_create_descriptor_buffer(struct d3d12_descriptor_heap *descriptor_heap)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &descriptor_heap->device->vk_procs;
+@@ -9344,6 +9411,20 @@
+         return S_OK;
+ 
+     descriptor_count = descriptor_heap->desc.NumDescriptors;
++    /* hp: Death Stranding asks for two 1M-slot shader-visible heaps (183 MB of GPU memory each) and uses a few
++     * thousand slots; HP_DESC_HEAP_CAP=<n> backs only the first n (hp_desc_heap_report logs the highest slot used). */
++    if (descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
++            (descriptor_heap->desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
++    {
++        const char *e = getenv("HP_DESC_HEAP_CAP");
++        VkDeviceSize cap = e ? strtoull(e, NULL, 0) : 0;
++        if (cap >= 4096 && descriptor_count > cap)
++        {
++            ERR("hp: shader-visible heap of %llu descriptors backed for %llu only\n",
++                    (unsigned long long)descriptor_count, (unsigned long long)cap);
++            descriptor_count = cap;
++        }
++    }
+     if (descriptor_heap->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+             d3d12_descriptor_heap_require_padding_descriptors(device))
+     {
+@@ -9452,13 +9533,15 @@
+         else
+             usage |= VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
++        ERR("hp: descriptor buffer %llu MB for %llu descriptors (%u sets)\n", (unsigned long long)(total_alloc_size >> 20),
++                (unsigned long long)descriptor_count, set_count);
+         if (FAILED(hr = vkd3d_create_buffer_explicit_usage(device, usage, total_alloc_size,
+                 "descriptor-buffer", &descriptor_heap->descriptor_buffer.vk_buffer)))
+             return hr;
+ 
+         property_flags = device->memory_info.descriptor_heap_memory_properties;
+ 
+-        if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, descriptor_heap->descriptor_buffer.vk_buffer,
++        if (FAILED(hr = hp_alloc_desc_heap_mem(device, descriptor_heap->descriptor_buffer.vk_buffer,
+                 property_flags, 0,
+                 &descriptor_heap->descriptor_buffer.device_allocation)))
+         {
+@@ -9512,6 +9595,9 @@
+             memcpy(dst, src, size);
+             dst += size;
+         }
++        if (descriptor_count >= 100000 && size <= sizeof(hp_big_heaps[0].null))
++            hp_desc_heap_register(descriptor_heap->descriptor_buffer.host_allocation + src_null_payload_offsets[i],
++                    size, descriptor_count, src);
+     }
+ 
+     return S_OK;
+@@ -9808,7 +9894,7 @@
+ 
+         property_flags = device->memory_info.descriptor_heap_memory_properties;
+ 
+-        if (FAILED(hr = vkd3d_allocate_internal_buffer_memory(device, descriptor_heap->vk_buffer,
++        if (FAILED(hr = hp_alloc_desc_heap_mem(device, descriptor_heap->vk_buffer,
+                 property_flags, 0, &descriptor_heap->device_allocation)))
+             return hr;
+ 
+@@ -10251,6 +10337,8 @@
+     }
+ #endif
+ 
++    ERR("hp: CreateDescriptorHeap type %u count %u flags %#x (path: %s)\n", desc->Type, desc->NumDescriptors, desc->Flags,
++            d3d12_device_use_descriptor_heap(device) ? "heap" : d3d12_device_uses_descriptor_buffers(device) ? "buffer" : "sets");
+     if (!(descriptor_size = d3d12_device_get_descriptor_handle_increment_size(device, desc->Type)))
+     {
+         WARN("No descriptor size for descriptor type %#x.\n", desc->Type);
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -20,6 +20,10 @@
+ #define VKD3D_DBG_CHANNEL VKD3D_DBG_CHANNEL_API
+ 
+ #include "vkd3d_private.h"
++static __thread struct d3d12_pipeline_state *hp_reloading; /* hp: see hp_pso_reload */
++static VkPipelineCache hp_cache_acquire(struct d3d12_device *device);
++static void hp_cache_release(void);
++uint64_t hp_pso_code_bytes; /* hp: SPIR-V + DXBC bytes of all graphics PSOs created */
+ #include "vkd3d_descriptor_debug.h"
+ #include "vkd3d_rw_spinlock.h"
+ #include "vkd3d_timestamp_profiler.h"
+@@ -2893,6 +2897,7 @@
+ 
+         d3d12_pipeline_state_free_spirv_code(state);
+         d3d12_pipeline_state_free_spirv_code_debug(state);
++        hp_pso_unregister(state);
+         if (d3d12_pipeline_state_is_graphics(state))
+             d3d12_pipeline_state_destroy_graphics(state, device);
+         else if (d3d12_pipeline_state_is_compute(state))
+@@ -6180,6 +6185,9 @@
+      * This is an application bug if it happens.
+      * If we couldn't compile pipeline early due to e.g. UNKNOWN topology or unknown number of patch control points,
+      * we have to defer the compile, but this is esoteric behavior and should never happen in practice. */
++    for (i = 0; i < graphics->stage_count; i++)
++        __atomic_add_fetch(&hp_pso_code_bytes, graphics->code[i].size + graphics->cached_desc.bytecode[i].BytecodeLength,
++                __ATOMIC_RELAXED);
+     state->pso_is_fully_dynamic =
+             graphics->pipeline &&
+             !d3d12_graphics_pipeline_state_has_unknown_dsv_format_with_test(graphics);
+@@ -6492,6 +6500,9 @@
+      * For graphics pipelines, we have to keep VkShaderModules around in case we need fallback pipelines.
+      * If we keep the SPIR-V around in memory, we can always create shader modules on-demand in case we
+      * need to actually create fallback pipelines. This avoids unnecessary memory bloat. */
++    /* hp: copy the SPIR-V of fully dynamic PSOs to storage so idle pipelines can be unloaded. */
++    hp_pso_register(object);
++
+     if (desc_cached_pso->blob.CachedBlobSizeInBytes ||
+             (device->disk_cache.library && (device->disk_cache.library->flags & VKD3D_PIPELINE_LIBRARY_FLAG_SHADER_IDENTIFIER)) ||
+             VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_NO_SERIALIZE_SPIRV))
+@@ -6797,6 +6808,7 @@
+     VkPipelineCreateFlags2CreateInfo flags2;
+     VkPipelineCreationFeedbackEXT feedback;
+     uint32_t stages_module_dup_mask = 0;
++    bool hp_cache_held = false;
+     VkPipeline vk_pipeline;
+     unsigned int i;
+     VkResult vr;
+@@ -6965,6 +6977,12 @@
+     if (flags2.flags)
+         vk_prepend_struct(&pipeline_desc, &flags2);
+ 
++    /* hp: with no cache given, Turnip keeps every shader in its device-wide memory cache for
++     * the life of the process, so destroying idle pipelines frees nothing. Use our own cache,
++     * which hp_pso_sweep destroys and replaces regularly. */
++    if (vk_cache == VK_NULL_HANDLE && (vk_cache = hp_cache_acquire(device)))
++        hp_cache_held = true;
++
+     vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, vk_cache, 1, &pipeline_desc, NULL, &vk_pipeline));
+ 
+     if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
+@@ -7000,6 +7018,13 @@
+             INFO("[IDENTIFIER] No graphics identifier\n");
+     }
+ 
++    if (vr == VK_PIPELINE_COMPILE_REQUIRED && hp_reloading == state)
++    {
++        /* hp: rebuilding an unloaded pipeline; hp_pso_reload compiles from its own DXBC copy. */
++        vk_pipeline = VK_NULL_HANDLE;
++        goto err;
++    }
++
+     if (vr == VK_PIPELINE_COMPILE_REQUIRED)
+     {
+         if (FAILED(hr = vkd3d_late_compile_shader_stages(state)))
+@@ -7043,6 +7068,9 @@
+         graphics->library_create_flags = flags2.flags & VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+ 
+ err:
++    if (hp_cache_held)
++        hp_cache_release();
++
+     /* Clean up any temporary SPIR-V modules we created. */
+     while (stages_module_dup_mask)
+     {
+@@ -8416,3 +8444,551 @@
+     ERR("No set found for flags %#x.\n", flags);
+     return 0;
+ }
++
++/* hp: idle pipeline unloading.
++ * On Turnip every compiled VkPipeline keeps ~15 KB of GPU memory; Death Stranding creates
++ * ~18,700 PSOs (~280 MB), most of them used only while loading or in other areas, which on an
++ * 8 GB phone is enough to get the game killed by the low-memory killer.
++ * Fully dynamic PSOs drop their SPIR-V after compiling, so at creation we copy it to a spill
++ * file on storage (deduplicated: many PSOs share shaders). Pipelines not bound for
++ * HP_PSO_UNLOAD_SECS seconds (default 60, 0 disables) are unloaded and rebuilt from the spill
++ * file (plus Mesa's disk cache) on their next bind.
++ * This relies on the game never re-executing a command list without Reset (measured: 0 of
++ * ~97,000), so a pipeline idle that long is not referenced by pending GPU work. The VkPipeline
++ * itself is destroyed HP_PSO_DESTROY_DELAY seconds later still, to cover a bind racing the unload. */
++#include <fcntl.h>
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++
++#define HP_PSO_DESTROY_DELAY 10
++#define HP_PSO_SWEEP_INTERVAL 5
++
++struct hp_pso_dead
++{
++    VkPipeline pipeline;
++    uint32_t time;
++};
++
++struct hp_spill_entry
++{
++    uint64_t hash;
++    uint64_t off;
++    uint32_t size; /* 0 = empty slot */
++};
++
++static pthread_mutex_t hp_pso_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct d3d12_pipeline_state **hp_pso_reg;
++static size_t hp_pso_reg_count, hp_pso_reg_size;
++static struct hp_pso_dead *hp_pso_dead_list;
++static size_t hp_pso_dead_count, hp_pso_dead_size;
++static struct d3d12_device *hp_pso_device;
++static int hp_pso_unload_secs = -1;
++static uint32_t hp_pso_last_sweep;
++static uint64_t hp_pso_unloads, hp_pso_reloads, hp_pso_unloaded_now, hp_pso_reload_ns;
++/* register calls; not graphics/disabled; not fully dynamic; no pipeline; library; no SPIR-V (module kept); no SPIR-V (no module) */
++static uint64_t hp_pso_why[8]; /* [7]: rebuilds that needed the DXBC copy */
++void hp_pso_why_stats(uint64_t out[8])
++{
++    unsigned int i;
++    for (i = 0; i < 8; i++)
++        out[i] = __atomic_load_n(&hp_pso_why[i], __ATOMIC_RELAXED);
++}
++
++static pthread_mutex_t hp_spill_mutex = PTHREAD_MUTEX_INITIALIZER;
++static int hp_spill_fd = -2;
++static uint64_t hp_spill_end;
++static struct hp_spill_entry *hp_spill_tab;
++static size_t hp_spill_tab_size, hp_spill_tab_count;
++
++static uint32_t hp_now(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
++    return (uint32_t)ts.tv_sec;
++}
++
++static int hp_pso_unload_enabled(void)
++{
++    if (hp_pso_unload_secs < 0)
++    {
++        const char *e = getenv("HP_PSO_UNLOAD_SECS");
++        int v = e && *e ? atoi(e) : 60;
++        hp_pso_unload_secs = v > 0 ? v : 0;
++    }
++    return hp_pso_unload_secs;
++}
++
++static uint64_t hp_spill_hash(const void *data, size_t size)
++{
++    const unsigned char *b = data;
++    uint64_t h = 1469598103934665603ull, w;
++    size_t i;
++
++    for (i = 0; i + 8 <= size; i += 8)
++    {
++        memcpy(&w, b + i, 8);
++        h = (h ^ w) * 1099511628211ull;
++        h ^= h >> 29;
++    }
++    for (; i < size; i++)
++        h = (h ^ b[i]) * 1099511628211ull;
++    return h ^ size;
++}
++
++static bool hp_spill_open_locked(void)
++{
++    const char *dir;
++    char path[1024];
++
++    if (hp_spill_fd != -2)
++        return hp_spill_fd >= 0;
++
++    dir = getenv("VKD3D_SHADER_CACHE_PATH");
++    snprintf(path, sizeof(path), "%s/hp_pso_spill.bin", dir && *dir ? dir : ".");
++    hp_spill_fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
++    if (hp_spill_fd < 0)
++        ERR("hp: cannot open pipeline spill file %s, idle pipelines stay loaded.\n", path);
++    else
++        ERR("hp: pipeline spill file %s, unloading pipelines idle for %d s.\n", path, hp_pso_unload_secs);
++    return hp_spill_fd >= 0;
++}
++
++static bool hp_spill_store(const void *code, size_t size, uint64_t *off)
++{
++    uint64_t hash = hp_spill_hash(code, size);
++    struct hp_spill_entry *tab;
++    size_t i, j, k, mask, new_size;
++    bool ok = false;
++
++    pthread_mutex_lock(&hp_spill_mutex);
++    if (!hp_spill_open_locked())
++        goto out;
++
++    if ((hp_spill_tab_count + 1) * 2 > hp_spill_tab_size)
++    {
++        new_size = hp_spill_tab_size ? hp_spill_tab_size * 2 : 4096;
++        if (!(tab = vkd3d_calloc(new_size, sizeof(*tab))))
++            goto out;
++        for (j = 0; j < hp_spill_tab_size; j++)
++        {
++            if (!hp_spill_tab[j].size)
++                continue;
++            for (k = hp_spill_tab[j].hash & (new_size - 1); tab[k].size; k = (k + 1) & (new_size - 1))
++                ;
++            tab[k] = hp_spill_tab[j];
++        }
++        vkd3d_free(hp_spill_tab);
++        hp_spill_tab = tab;
++        hp_spill_tab_size = new_size;
++    }
++
++    mask = hp_spill_tab_size - 1;
++    for (i = hash & mask; hp_spill_tab[i].size; i = (i + 1) & mask)
++    {
++        if (hp_spill_tab[i].hash == hash && hp_spill_tab[i].size == size)
++        {
++            *off = hp_spill_tab[i].off;
++            ok = true;
++            goto out;
++        }
++    }
++
++    if (pwrite(hp_spill_fd, code, size, hp_spill_end) != (ssize_t)size)
++    {
++        ERR("hp: pipeline spill write failed.\n");
++        goto out;
++    }
++    hp_spill_tab[i].hash = hash;
++    hp_spill_tab[i].off = hp_spill_end;
++    hp_spill_tab[i].size = size;
++    hp_spill_tab_count++;
++    *off = hp_spill_end;
++    hp_spill_end += size;
++    ok = true;
++
++out:
++    pthread_mutex_unlock(&hp_spill_mutex);
++    return ok;
++}
++
++void hp_pso_register(struct d3d12_pipeline_state *state)
++{
++    struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
++    uint64_t off[VKD3D_MAX_SHADER_STAGES];
++    uint32_t size[VKD3D_MAX_SHADER_STAGES];
++    struct d3d12_pipeline_state **reg;
++    uint32_t dxbc_mask = 0;
++    unsigned int i;
++    size_t n;
++
++    static unsigned int hp_rejects;
++
++    __atomic_add_fetch(&hp_pso_why[0], 1, __ATOMIC_RELAXED);
++    if (!hp_pso_unload_enabled() || !d3d12_pipeline_state_is_graphics(state))
++    {
++        __atomic_add_fetch(&hp_pso_why[1], 1, __ATOMIC_RELAXED);
++        return;
++    }
++    if (!state->pso_is_fully_dynamic || !graphics->pipeline || graphics->library)
++    {
++        __atomic_add_fetch(&hp_pso_why[!state->pso_is_fully_dynamic ? 2 : !graphics->pipeline ? 3 : 4], 1, __ATOMIC_RELAXED);
++        if (__atomic_fetch_add(&hp_rejects, 1, __ATOMIC_RELAXED) < 5)
++            ERR("hp: PSO %p not unloadable: fully dynamic %d, pipeline %d, library %d.\n", (void *)state,
++                    state->pso_is_fully_dynamic, !!graphics->pipeline, !!graphics->library);
++        return;
++    }
++
++    /* Each stage needs either its SPIR-V, or a shader identifier (the driver finds the compiled
++     * shader in its cache) plus the DXBC in case the driver no longer has it. The DXBC is the
++     * application's memory, only valid during CreatePipelineState, so it is copied out here. */
++    for (i = 0; i < graphics->stage_count; i++)
++    {
++        if (graphics->code[i].code && graphics->code[i].size)
++        {
++            size[i] = graphics->code[i].size;
++            if (!hp_spill_store(graphics->code[i].code, size[i], &off[i]))
++                return;
++        }
++        else if (graphics->stages[i].module == VK_NULL_HANDLE &&
++                graphics->identifier_create_infos[i].identifierSize &&
++                graphics->cached_desc.bytecode[i].BytecodeLength)
++        {
++            size[i] = graphics->cached_desc.bytecode[i].BytecodeLength;
++            if (!hp_spill_store(graphics->cached_desc.bytecode[i].pShaderBytecode, size[i], &off[i]))
++                return;
++            dxbc_mask |= 1u << i;
++        }
++        else
++        {
++            __atomic_add_fetch(&hp_pso_why[graphics->stages[i].module ? 5 : 6], 1, __ATOMIC_RELAXED);
++            if (__atomic_fetch_add(&hp_rejects, 1, __ATOMIC_RELAXED) < 5)
++                ERR("hp: PSO %p not unloadable: stage %u of %u has no SPIR-V, identifier or DXBC.\n",
++                        (void *)state, i, graphics->stage_count);
++            return;
++        }
++    }
++    for (i = 0; i < graphics->stage_count; i++)
++    {
++        state->hp_spill_off[i] = off[i];
++        state->hp_spill_size[i] = size[i];
++    }
++    state->hp_dxbc_mask = dxbc_mask;
++    state->hp_last_use = hp_now();
++
++    pthread_mutex_lock(&hp_pso_mutex);
++    if (hp_pso_reg_count == hp_pso_reg_size)
++    {
++        n = hp_pso_reg_size ? hp_pso_reg_size * 2 : 4096;
++        if (!(reg = vkd3d_realloc(hp_pso_reg, n * sizeof(*reg))))
++        {
++            pthread_mutex_unlock(&hp_pso_mutex);
++            return;
++        }
++        hp_pso_reg = reg;
++        hp_pso_reg_size = n;
++    }
++    hp_pso_device = state->device;
++    hp_pso_reg[hp_pso_reg_count++] = state;
++    state->hp_slot = hp_pso_reg_count;
++    pthread_mutex_unlock(&hp_pso_mutex);
++}
++
++void hp_pso_unregister(struct d3d12_pipeline_state *state)
++{
++    struct d3d12_pipeline_state *last;
++    size_t idx;
++
++    if (!state->hp_slot)
++        return;
++
++    pthread_mutex_lock(&hp_pso_mutex);
++    idx = state->hp_slot - 1;
++    last = hp_pso_reg[--hp_pso_reg_count];
++    hp_pso_reg[idx] = last;
++    last->hp_slot = idx + 1;
++    state->hp_slot = 0;
++    if (!state->graphics.pipeline)
++        hp_pso_unloaded_now--;
++    pthread_mutex_unlock(&hp_pso_mutex);
++}
++
++static void *hp_spill_read(uint64_t off, uint32_t size)
++{
++    void *buf;
++
++    if (!(buf = vkd3d_malloc(size)))
++        return NULL;
++    if (pread(hp_spill_fd, buf, size, off) != (ssize_t)size)
++    {
++        ERR("hp: cannot read back spilled shader code.\n");
++        vkd3d_free(buf);
++        return NULL;
++    }
++    return buf;
++}
++
++/* Creates modules for the stages in mask from the spill file: SPIR-V as is, DXBC compiled first.
++ * Identifiers of those stages are switched off while they have a module (Vulkan forbids both). */
++static bool hp_pso_create_modules(struct d3d12_pipeline_state *state, uint32_t mask, uint32_t saved_id_size[])
++{
++    struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
++    struct vkd3d_shader_code code;
++    D3D12_SHADER_BYTECODE dxbc;
++    unsigned int i;
++    void *buf;
++    HRESULT hr;
++
++    for (i = 0; i < graphics->stage_count; i++)
++    {
++        if (!(mask & (1u << i)))
++            continue;
++        if (!(buf = hp_spill_read(state->hp_spill_off[i], state->hp_spill_size[i])))
++            return false;
++        memset(&code, 0, sizeof(code));
++        if (state->hp_dxbc_mask & (1u << i))
++        {
++            dxbc.pShaderBytecode = buf;
++            dxbc.BytecodeLength = state->hp_spill_size[i];
++            hr = vkd3d_compile_shader_stage(state, state->device, graphics->cached_desc.bytecode_stages[i],
++                    &dxbc, &code, NULL);
++            vkd3d_free(buf);
++            if (FAILED(hr))
++                return false;
++            hr = d3d12_pipeline_state_create_shader_module(state->device, &graphics->stages[i].module, &code);
++            vkd3d_shader_free_shader_code(&code);
++            saved_id_size[i] = graphics->identifier_create_infos[i].identifierSize;
++            graphics->identifier_create_infos[i].identifierSize = 0;
++        }
++        else
++        {
++            code.code = buf;
++            code.size = state->hp_spill_size[i];
++            hr = d3d12_pipeline_state_create_shader_module(state->device, &graphics->stages[i].module, &code);
++            vkd3d_free(buf);
++        }
++        if (FAILED(hr))
++            return false;
++    }
++    return true;
++}
++
++static void hp_pso_reload(struct d3d12_pipeline_state *state)
++{
++    struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
++    uint32_t saved_id_size[VKD3D_MAX_SHADER_STAGES] = {0};
++    struct d3d12_device *device = state->device;
++    VkPipeline vk_pipeline = VK_NULL_HANDLE;
++    uint32_t all = (1u << graphics->stage_count) - 1;
++    struct timespec t0, t1;
++    uint32_t dynamic_flags;
++    unsigned int i;
++
++    pthread_mutex_lock(&hp_pso_mutex);
++    if (__atomic_load_n(&graphics->pipeline, __ATOMIC_SEQ_CST))
++        goto out;
++
++    clock_gettime(CLOCK_MONOTONIC, &t0);
++    hp_reloading = state;
++
++    /* First try: SPIR-V stages get modules, identifier stages ask the driver's cache. */
++    if (hp_pso_create_modules(state, all & ~state->hp_dxbc_mask, saved_id_size))
++        vk_pipeline = d3d12_pipeline_state_create_pipeline_variant(state, NULL, graphics->dsv_format,
++                VK_NULL_HANDLE, 0, &dynamic_flags);
++
++    /* The driver no longer had a shader: compile every identifier stage from our DXBC copy. */
++    if (!vk_pipeline && state->hp_dxbc_mask)
++    {
++        __atomic_add_fetch(&hp_pso_why[7], 1, __ATOMIC_RELAXED);
++        if (hp_pso_create_modules(state, state->hp_dxbc_mask, saved_id_size))
++            vk_pipeline = d3d12_pipeline_state_create_pipeline_variant(state, NULL, graphics->dsv_format,
++                    VK_NULL_HANDLE, 0, &dynamic_flags);
++    }
++
++    hp_reloading = NULL;
++    d3d12_pipeline_state_destroy_shader_modules(state, device);
++    for (i = 0; i < graphics->stage_count; i++)
++        if (saved_id_size[i])
++            graphics->identifier_create_infos[i].identifierSize = saved_id_size[i];
++
++    if (vk_pipeline)
++    {
++        __atomic_store_n(&graphics->pipeline, vk_pipeline, __ATOMIC_SEQ_CST);
++        clock_gettime(CLOCK_MONOTONIC, &t1);
++        hp_pso_reloads++;
++        hp_pso_unloaded_now--;
++        hp_pso_reload_ns += (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000000ull + t1.tv_nsec - t0.tv_nsec;
++    }
++    else
++        ERR("hp: failed to rebuild unloaded pipeline %p.\n", (void *)state);
++out:
++    pthread_mutex_unlock(&hp_pso_mutex);
++}
++
++/* Called before every bind of a PSO; must stay cheap. */
++void hp_pso_touch(struct d3d12_pipeline_state *state)
++{
++    uint32_t now;
++
++    if (!state->hp_slot)
++        return;
++    now = hp_now();
++    if (__atomic_load_n(&state->hp_last_use, __ATOMIC_RELAXED) != now)
++        __atomic_store_n(&state->hp_last_use, now, __ATOMIC_SEQ_CST);
++    if (!__atomic_load_n(&state->graphics.pipeline, __ATOMIC_SEQ_CST))
++        hp_pso_reload(state);
++}
++
++/* hp: rotating pipeline cache, see d3d12_pipeline_state_create_pipeline_variant.
++ * Pipelines built within one rotation share shader binaries through it; once it is destroyed,
++ * a shader's memory is freed when the last pipeline using it is. */
++#define HP_CACHE_ROTATE_INTERVAL 30
++static pthread_rwlock_t hp_cache_lock = PTHREAD_RWLOCK_INITIALIZER;
++static VkPipelineCache hp_cache;
++static struct d3d12_device *hp_cache_device;
++static uint32_t hp_cache_born;
++static uint64_t hp_cache_rotations;
++
++static VkPipelineCache hp_cache_acquire(struct d3d12_device *device)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkPipelineCacheCreateInfo info;
++
++    if (!hp_pso_unload_enabled())
++        return VK_NULL_HANDLE;
++
++    pthread_rwlock_rdlock(&hp_cache_lock);
++    if (hp_cache)
++        return hp_cache;
++    pthread_rwlock_unlock(&hp_cache_lock);
++
++    pthread_rwlock_wrlock(&hp_cache_lock);
++    if (!hp_cache)
++    {
++        memset(&info, 0, sizeof(info));
++        info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++        if (VK_CALL(vkCreatePipelineCache(device->vk_device, &info, NULL, &hp_cache)) < 0)
++            hp_cache = VK_NULL_HANDLE;
++        hp_cache_device = device;
++        hp_cache_born = hp_now();
++    }
++    pthread_rwlock_unlock(&hp_cache_lock);
++
++    pthread_rwlock_rdlock(&hp_cache_lock);
++    if (hp_cache)
++        return hp_cache;
++    pthread_rwlock_unlock(&hp_cache_lock);
++    return VK_NULL_HANDLE;
++}
++
++static void hp_cache_release(void)
++{
++    pthread_rwlock_unlock(&hp_cache_lock);
++}
++
++static void hp_cache_rotate(uint32_t now)
++{
++    const struct vkd3d_vk_device_procs *vk_procs;
++
++    if (!hp_cache || now - hp_cache_born < HP_CACHE_ROTATE_INTERVAL)
++        return;
++    if (pthread_rwlock_trywrlock(&hp_cache_lock))
++        return;
++    if (hp_cache)
++    {
++        vk_procs = &hp_cache_device->vk_procs;
++        VK_CALL(vkDestroyPipelineCache(hp_cache_device->vk_device, hp_cache, NULL));
++        hp_cache = VK_NULL_HANDLE;
++        hp_cache_rotations++;
++    }
++    pthread_rwlock_unlock(&hp_cache_lock);
++}
++
++/* Called from ExecuteCommandLists; does work at most every HP_PSO_SWEEP_INTERVAL seconds. */
++void hp_pso_sweep(void)
++{
++    const struct vkd3d_vk_device_procs *vk_procs;
++    struct d3d12_pipeline_state *s;
++    struct hp_pso_dead *dead;
++    uint32_t now, secs;
++    VkPipeline p;
++    size_t i, n;
++
++    if (hp_pso_unload_secs <= 0 || !hp_pso_device)
++        return;
++    now = hp_now();
++    if (now - __atomic_load_n(&hp_pso_last_sweep, __ATOMIC_RELAXED) < HP_PSO_SWEEP_INTERVAL)
++        return;
++    if (pthread_mutex_trylock(&hp_pso_mutex))
++        return;
++    __atomic_store_n(&hp_pso_last_sweep, now, __ATOMIC_RELAXED);
++    hp_cache_rotate(now);
++    vk_procs = &hp_pso_device->vk_procs;
++    secs = hp_pso_unload_secs;
++
++    for (i = n = 0; i < hp_pso_dead_count; i++)
++    {
++        if (now - hp_pso_dead_list[i].time >= HP_PSO_DESTROY_DELAY)
++            VK_CALL(vkDestroyPipeline(hp_pso_device->vk_device, hp_pso_dead_list[i].pipeline, NULL));
++        else
++            hp_pso_dead_list[n++] = hp_pso_dead_list[i];
++    }
++    hp_pso_dead_count = n;
++
++    for (i = 0; i < hp_pso_reg_count; i++)
++    {
++        s = hp_pso_reg[i];
++        if (!(p = s->graphics.pipeline))
++            continue;
++        if (now - __atomic_load_n(&s->hp_last_use, __ATOMIC_SEQ_CST) < secs)
++            continue;
++        if (hp_pso_dead_count == hp_pso_dead_size)
++        {
++            n = hp_pso_dead_size ? hp_pso_dead_size * 2 : 1024;
++            if (!(dead = vkd3d_realloc(hp_pso_dead_list, n * sizeof(*dead))))
++                break;
++            hp_pso_dead_list = dead;
++            hp_pso_dead_size = n;
++        }
++        __atomic_store_n(&s->graphics.pipeline, VK_NULL_HANDLE, __ATOMIC_SEQ_CST);
++        /* A bind may have raced us: it stores hp_last_use before reading the pipeline,
++         * so either we see its timestamp here or it sees NULL and waits for our lock. */
++        if (now - __atomic_load_n(&s->hp_last_use, __ATOMIC_SEQ_CST) < secs)
++        {
++            __atomic_store_n(&s->graphics.pipeline, p, __ATOMIC_SEQ_CST);
++            continue;
++        }
++        hp_pso_dead_list[hp_pso_dead_count].pipeline = p;
++        hp_pso_dead_list[hp_pso_dead_count].time = now;
++        hp_pso_dead_count++;
++        hp_pso_unloads++;
++        hp_pso_unloaded_now++;
++    }
++    pthread_mutex_unlock(&hp_pso_mutex);
++}
++
++/* Stops further unloading; already unloaded pipelines are still rebuilt on use. */
++void hp_pso_disable(void)
++{
++    ERR("hp: a command list was executed twice without Reset, no longer unloading idle pipelines.\n");
++    __atomic_store_n(&hp_pso_unload_secs, 0, __ATOMIC_RELAXED);
++}
++
++void hp_pso_unload_stats(uint64_t *managed, uint64_t *unloaded, uint64_t *unloads, uint64_t *reloads,
++        uint64_t *reload_ms, uint64_t *spill_bytes, uint64_t *with_pso_cache)
++{
++    size_t i, c = 0;
++
++    pthread_mutex_lock(&hp_pso_mutex);
++    for (i = 0; i < hp_pso_reg_count; i++)
++        if (hp_pso_reg[i]->vk_pso_cache)
++            c++;
++    *managed = hp_pso_reg_count;
++    *unloaded = hp_pso_unloaded_now;
++    *unloads = hp_pso_unloads;
++    *reloads = hp_pso_reloads;
++    *reload_ms = hp_pso_reload_ns / 1000000;
++    *with_pso_cache = c ? c : hp_cache_rotations; /* no PSO has its own cache with the global cache on */
++    pthread_mutex_unlock(&hp_pso_mutex);
++    *spill_bytes = __atomic_load_n(&hp_spill_end, __ATOMIC_RELAXED);
++}
+--- a/libs/vkd3d/swapchain.c
++++ b/libs/vkd3d/swapchain.c
+@@ -23,6 +23,19 @@
+ #endif
+ #include "vkd3d_private.h"
+ #include "vkd3d_timestamp_profiler.h"
++#ifdef __ANDROID__
++#include <vulkan/vulkan_android.h>
++#include <errno.h>
++#include <time.h>
++#endif
++
++/* hp: when set, the present blit reads this image (a frame-generation output) instead of the
++ * game's backbuffer. Only touched on the present task. See hp_fg_frame. */
++static VkImage hp_fg_src_image;
++#ifdef __ANDROID__
++static VkResult hp_defer_join(struct dxgi_vk_swap_chain *chain);
++static _Atomic int hp_tl_seconds, hp_tl_stop;
++#endif
+ 
+ static inline bool vkd3d_swapchain_present_mode_parse(const char *string, VkPresentModeKHR *present_mode)
+ {
+@@ -595,6 +608,16 @@
+ {
+     /* Join with waiter thread first to avoid any sync issues. */
+     dxgi_vk_swap_chain_cleanup_waiter_thread(chain);
++#ifdef __ANDROID__
++    hp_defer_join(chain);
++    hp_tl_stop = 1;     /* the timeline thread reads this swapchain */
++    while (hp_tl_seconds)
++    {
++        const struct timespec ms = { 0, 1000000 };
++        nanosleep(&ms, NULL);
++    }
++    hp_tl_stop = 0;
++#endif
+ 
+     dxgi_vk_swap_chain_cleanup_frame_rate_limiter(chain);
+     dxgi_vk_swap_chain_cleanup_low_latency(chain);
+@@ -1082,6 +1105,7 @@
+ 
+     TRACE("iface %p, SyncInterval %u, PresentFlags #%x, pPresentParameters %p.\n",
+             iface, SyncInterval, PresentFlags, pPresentParameters);
++    { extern volatile int hp_trace_on; void hp_trace(int kind, uint64_t a, uint64_t b); if (hp_trace_on) hp_trace('P', chain->user.present_count, 0); }
+     (void)pPresentParameters;
+ 
+     /* Defer this to DXVK DXGI since it checks the HWND directly. */
+@@ -2376,6 +2400,8 @@
+      * it is valid, but we need to ignore the blit, just clear backbuffer. */
+     resource = chain->user.backbuffers[chain->request.user_index];
+     blank_present = vkd3d_atomic_uint32_load_explicit(&resource->initial_layout_transition, vkd3d_memory_order_relaxed) != 0;
++    if (hp_fg_src_image)
++        blank_present = false;
+ 
+     if (blank_present)
+         WARN("Application is presenting user index %u, but it has never been rendered to.\n", chain->request.user_index);
+@@ -2419,6 +2445,9 @@
+     blit_command = !blank_present &&
+             viewport.width == (float)chain->present.backbuffer_width &&
+             viewport.height == (float)chain->present.backbuffer_height;
++    /* hp: a generated frame is always copied (it has no view for the draw path), stretched if needed. */
++    if (hp_fg_src_image)
++        blit_command = true;
+ 
+     memset(&dep_info, 0, sizeof(dep_info));
+     dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+@@ -2442,11 +2471,11 @@
+         image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+         image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+         image_barrier[1].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+-        image_barrier[1].oldLayout = user_backbuffer->common_layout;
++        image_barrier[1].oldLayout = hp_fg_src_image ? VK_IMAGE_LAYOUT_GENERAL : user_backbuffer->common_layout;
+         image_barrier[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+         image_barrier[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+         image_barrier[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-        image_barrier[1].image = user_backbuffer->res.vk_image;
++        image_barrier[1].image = hp_fg_src_image ? hp_fg_src_image : user_backbuffer->res.vk_image;
+         image_barrier[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+         image_barrier[1].subresourceRange.levelCount = 1;
+         image_barrier[1].subresourceRange.layerCount = 1;
+@@ -2498,7 +2527,7 @@
+         blit.dstOffsets[1].y = (int)chain->present.backbuffer_height;
+         blit.dstOffsets[1].z = 1;
+ 
+-        VK_CALL(vkCmdBlitImage(vk_cmd, user_backbuffer->res.vk_image,
++        VK_CALL(vkCmdBlitImage(vk_cmd, hp_fg_src_image ? hp_fg_src_image : user_backbuffer->res.vk_image,
+                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                 chain->present.vk_backbuffer_images[swapchain_index],
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+@@ -2551,7 +2580,7 @@
+         image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_NONE;
+         image_barrier[1].dstAccessMask = VK_ACCESS_2_NONE;
+         image_barrier[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+-        image_barrier[1].newLayout = user_backbuffer->common_layout;
++        image_barrier[1].newLayout = hp_fg_src_image ? VK_IMAGE_LAYOUT_GENERAL : user_backbuffer->common_layout;
+     }
+     else
+     {
+@@ -2924,6 +2953,164 @@
+     return use_present_timing_target;
+ }
+ 
++static bool dxgi_vk_swap_chain_suboptimal_needs_recreation(struct dxgi_vk_swap_chain *chain)
++{
++#ifdef __ANDROID__
++    /* hp: a phone panel is portrait, so Android reports SUBOPTIMAL for every landscape frame that leaves the
++     * rotation to the compositor (preTransform IDENTITY). Recreating cannot change that: it only drained the
++     * GPU and rebuilt the swapchain on every present. Recreate only if the surface size really changed. */
++    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
++    VkSurfaceCapabilitiesKHR caps;
++
++    if (VK_CALL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(chain->queue->device->vk_physical_device,
++            chain->vk_surface, &caps)) != VK_SUCCESS)
++        return true;
++    if (caps.currentExtent.width == UINT32_MAX)
++        return false;
++    return caps.currentExtent.width != chain->present.backbuffer_width ||
++            caps.currentExtent.height != chain->present.backbuffer_height;
++#else
++    return true;
++#endif
++}
++
++#ifdef __ANDROID__
++/* hp: the pause between a generated frame and the real one used to be a sleep on the queue's submission thread, so
++ * the game's next command lists sat in line behind it (about 22 ms a frame) while the GPU ran dry. Now the real
++ * frame's blit is submitted at once and only its vkQueuePresentKHR waits, on a thread of its own.
++ * hp_fg_pace_mode: 0 no pause, 1 the old sleep, 2 the thread (default). */
++int hp_fg_pace_mode = 2;
++int hp_extra_latency;      /* extra frames the game may queue ahead, 0..2 */
++void hp_present_timeline(int seconds);
++
++static struct
++{
++    pthread_mutex_t lock;
++    pthread_cond_t cond;    /* CLOCK_MONOTONIC */
++    int started;            /* 1: running, -1: could not start */
++    bool busy, hurry;
++    struct dxgi_vk_swap_chain *chain;
++    uint64_t due_ns;
++    VkSwapchainKHR swapchain;
++    VkSemaphore semaphore;
++    VkFence fence;
++    bool has_fence, has_mode;
++    VkPresentModeKHR mode;
++    uint32_t index;
++    VkResult result;
++} hp_defer = { PTHREAD_MUTEX_INITIALIZER };
++static uint64_t hp_defer_due_ns;   /* set around the real frame's present iteration; submission thread only */
++
++static void *hp_defer_worker(void *arg)
++{
++    vkd3d_set_thread_name("hp-present");
++    pthread_mutex_lock(&hp_defer.lock);
++    for (;;)
++    {
++        const struct vkd3d_vk_device_procs *vk_procs;
++        VkSwapchainPresentFenceInfoKHR fence_info;
++        VkSwapchainPresentModeInfoKHR mode_info;
++        VkResult vr, each = VK_SUCCESS;
++        VkPresentInfoKHR info;
++        struct timespec ts;
++        VkQueue vk_queue;
++
++        if (!hp_defer.busy)
++        {
++            pthread_cond_wait(&hp_defer.cond, &hp_defer.lock);
++            continue;
++        }
++        ts.tv_sec = hp_defer.due_ns / 1000000000ull;
++        ts.tv_nsec = hp_defer.due_ns % 1000000000ull;
++        while (!hp_defer.hurry && pthread_cond_timedwait(&hp_defer.cond, &hp_defer.lock, &ts) != ETIMEDOUT)
++            ;
++        /* busy stays set: nobody else touches the slot until the present is done. */
++        pthread_mutex_unlock(&hp_defer.lock);
++
++        vk_procs = &hp_defer.chain->queue->device->vk_procs;
++        memset(&info, 0, sizeof(info));
++        info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
++        info.waitSemaphoreCount = 1;
++        info.pWaitSemaphores = &hp_defer.semaphore;
++        info.swapchainCount = 1;
++        info.pSwapchains = &hp_defer.swapchain;
++        info.pImageIndices = &hp_defer.index;
++        info.pResults = &each;
++        if (hp_defer.has_fence)
++        {
++            memset(&fence_info, 0, sizeof(fence_info));
++            fence_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT;
++            fence_info.swapchainCount = 1;
++            fence_info.pFences = &hp_defer.fence;
++            vk_prepend_struct(&info, &fence_info);
++        }
++        if (hp_defer.has_mode)
++        {
++            memset(&mode_info, 0, sizeof(mode_info));
++            mode_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT;
++            mode_info.swapchainCount = 1;
++            mode_info.pPresentModes = &hp_defer.mode;
++            vk_prepend_struct(&info, &mode_info);
++        }
++        vk_queue = vkd3d_queue_acquire(hp_defer.chain->queue->vkd3d_queue);
++        vr = VK_CALL(vkQueuePresentKHR(vk_queue, &info));
++        vkd3d_queue_release(hp_defer.chain->queue->vkd3d_queue);
++        if (vr == VK_SUCCESS && each != VK_SUCCESS)
++            vr = each;
++
++        pthread_mutex_lock(&hp_defer.lock);
++        hp_defer.result = vr;
++        hp_defer.busy = false;
++        pthread_cond_broadcast(&hp_defer.cond);
++    }
++    return arg;
++}
++
++static bool hp_defer_start(void)
++{
++    pthread_condattr_t attr;
++    pthread_t thread;
++
++    if (!hp_defer.started)
++    {
++        pthread_condattr_init(&attr);
++        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++        pthread_cond_init(&hp_defer.cond, &attr);
++        pthread_condattr_destroy(&attr);
++        hp_defer.started = pthread_create(&thread, NULL, hp_defer_worker, NULL) ? -1 : 1;
++        if (hp_defer.started > 0)
++            pthread_detach(thread);
++    }
++    return hp_defer.started > 0;
++}
++
++/* Wait until the real frame handed to the thread is on its way, sending it now if it is still pausing.
++ * Returns its present result, once. */
++static VkResult hp_defer_join(struct dxgi_vk_swap_chain *chain)
++{
++    VkResult vr = VK_SUCCESS;
++
++    if (hp_defer.started <= 0)
++        return vr;
++    pthread_mutex_lock(&hp_defer.lock);
++    if (hp_defer.chain == chain)
++    {
++        if (hp_defer.busy)
++        {
++            hp_defer.hurry = true;
++            pthread_cond_broadcast(&hp_defer.cond);
++            while (hp_defer.busy)
++                pthread_cond_wait(&hp_defer.cond, &hp_defer.lock);
++        }
++        vr = hp_defer.result;
++        hp_defer.result = VK_SUCCESS;
++        hp_defer.chain = NULL;
++    }
++    pthread_mutex_unlock(&hp_defer.lock);
++    return vr;
++}
++#endif
++
+ static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chain, uint64_t present_count, unsigned int retry_counter)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
+@@ -2951,7 +3138,7 @@
+     VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
+ 
+     /* Handle any errors and retry as needed. If we cannot make meaningful forward progress, just give up and retry later. */
+-    if (vr == VK_SUBOPTIMAL_KHR || vr < 0)
++    if (vr < 0 || (vr == VK_SUBOPTIMAL_KHR && dxgi_vk_swap_chain_suboptimal_needs_recreation(chain)))
+         chain->present.force_swapchain_recreation = true;
+     if (vr < 0)
+         dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
+@@ -3067,6 +3254,34 @@
+             vk_prepend_struct(&present_info, &timings_info);
+     }
+ 
++#ifdef __ANDROID__
++    if (hp_defer_due_ns && !use_present_id && !chain->present.timing && !chain->queue->device->vk_info.NV_low_latency2 &&
++            hp_defer_start())
++    {
++        pthread_mutex_lock(&hp_defer.lock);
++        while (hp_defer.busy) /* another swapchain's frame */
++            pthread_cond_wait(&hp_defer.cond, &hp_defer.lock);
++        hp_defer.chain = chain;
++        hp_defer.due_ns = hp_defer_due_ns;
++        hp_defer.swapchain = chain->present.vk_swapchain;
++        hp_defer.semaphore = chain->present.vk_release_semaphores[swapchain_index];
++        hp_defer.has_fence = chain->swapchain_maintenance1;
++        if (hp_defer.has_fence)
++            hp_defer.fence = chain->present.vk_swapchain_fences[chain->present.swapchain_fence_index];
++        hp_defer.has_mode = chain->swapchain_maintenance1 && chain->present.compatible_unlocked_present_mode;
++        hp_defer.mode = chain->present.selected_present_mode;
++        hp_defer.index = swapchain_index;
++        hp_defer.result = VK_SUCCESS;
++        hp_defer.hurry = false;
++        hp_defer.busy = true;
++        pthread_cond_broadcast(&hp_defer.cond);
++        pthread_mutex_unlock(&hp_defer.lock);
++        /* The image belongs to that present now; the next callback joins it and handles its result. */
++        chain->present.current_backbuffer_index = UINT32_MAX;
++        return;
++    }
++#endif
++
+     vk_queue = vkd3d_queue_acquire(chain->queue->vkd3d_queue);
+     VKD3D_REGION_BEGIN(queue_present);
+     vr = VK_CALL(vkQueuePresentKHR(vk_queue, &present_info));
+@@ -3095,7 +3310,7 @@
+             chain->present.present_id_valid ? chain->present.present_id : 0);
+ 
+     /* Handle any errors and retry as needed. If we cannot make meaningful forward progress, just give up and retry later. */
+-    if (vr == VK_SUBOPTIMAL_KHR || vr < 0)
++    if (vr < 0 || (vr == VK_SUBOPTIMAL_KHR && dxgi_vk_swap_chain_suboptimal_needs_recreation(chain)))
+         chain->present.force_swapchain_recreation = true;
+     if (vr < 0)
+         dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
+@@ -3149,11 +3364,810 @@
+     }
+ }
+ 
++#ifdef __ANDROID__
++/* hp: frame generation with Bloodframe (libbloodframe.so, MIT, github.com/ducvd89/bloodframe) running
++ * the released MAKO-FG blend (MAKO FG by Eugenio Segala, CC BY-NC 4.0, non-commercial use only).
++ * For every real frame the present task copies the game's backbuffer into a shared AHardwareBuffer,
++ * Bloodframe interpolates the frame halfway between the previous real frame and this one, and the
++ * present task shows that generated frame, waits half a frame interval, then shows the real one.
++ * This first version waits on the CPU for each step (the present task is its own thread), which is
++ * simple and safe; the cost is some latency.
++ * HP_FG=0 turns it off; HP_FG_MODEL is the MAKO-FG model directory (with model/ inside). */
++#include <dlfcn.h>
++#include <time.h>
++#include <unistd.h>
++
++void w64_log(const char *fmt, ...) __attribute__((weak, format(printf, 1, 2)));
++#define HP_FG_LOG(...) do { if (w64_log) w64_log(__VA_ARGS__); else ERR(__VA_ARGS__); } while (0)
++
++/* The C API of android/bb_lsfg.h, Bloodframe 2.0. */
++typedef struct { void *vk_get_instance_proc_addr; const char *dll_path; uint8_t device_uuid[16];
++        uint8_t driver_uuid[16]; float flow_scale; int32_t performance; int32_t generation_count;
++        int32_t shared_format; int32_t hdr; int32_t fp16; } hp_bb_config;
++typedef struct { uint32_t struct_size; uint32_t version; int32_t backend; int32_t reserved;
++        hp_bb_config config; const char *model_path; } hp_bb_config_v2;
++typedef struct { uint64_t input_ahb_usage; uint64_t output_ahb_usage; int32_t sync_fd_ok;
++        int32_t input_copy; int32_t output_copy; } hp_bb_info;
++typedef struct { int32_t out_ready_fd[3]; int32_t batch_complete_fd; int32_t gpu_synced; } hp_bb_present;
++
++typedef struct { uint32_t width, height, layers, format; uint64_t usage; uint32_t stride, rfu0; uint64_t rfu1; } hp_ahb_desc;
++
++#define HP_FG_OUT 2
++
++static hp_bb_info hp_fg_saved_info;
++
++static struct
++{
++    int state; /* 0: not tried, 1: running, -1: off or failed */
++    struct dxgi_vk_swap_chain *chain;
++    uint32_t width, height;
++    int ctx;
++    uint64_t frames;
++    struct AHardwareBuffer *ahb[3];
++    VkImage image[3];
++    VkDeviceMemory memory[3];
++    VkCommandPool pool;
++    /* Two frames in flight, three submissions each (copy in, take the output, hand it back). */
++    VkCommandBuffer cmd[6];
++    VkFence fences[6];
++    bool fence_busy[6];
++    VkSemaphore sem_copied;      /* our copy is done -> exported as a sync fd for Bloodframe */
++    VkSemaphore sem_ready[2];    /* Bloodframe's output is written (imported sync fd) */
++    VkSemaphore sem_done[2];     /* Bloodframe has finished reading the inputs (imported sync fd) */
++    bool done_pending;
++    PFN_vkGetSemaphoreFdKHR get_semaphore_fd;
++    PFN_vkImportSemaphoreFdKHR import_semaphore_fd;
++    uint64_t last_real_ns, interval_ns, stat_t0, stat_gen, stat_fg_ns;
++    /* time per step since the last log line: fences, copy submit, fd export, Bloodframe, present, pacing */
++    uint64_t stat_step_ns[6], stat_early;
++
++    int (*init_v2)(const hp_bb_config_v2 *, hp_bb_info *, char *, size_t);
++    int (*create_context)(struct AHardwareBuffer *, struct AHardwareBuffer *, struct AHardwareBuffer *const *,
++            uint32_t, uint32_t, uint32_t, int32_t, char *, size_t);
++    int (*present)(int, int, uint32_t, hp_bb_present *, char *, size_t);
++    int (*wait)(int, uint64_t);
++    void (*destroy_context)(int);
++    int (*diagnostics)(char *, size_t);
++    int (*ahb_allocate)(const hp_ahb_desc *, struct AHardwareBuffer **);
++    void (*ahb_release)(struct AHardwareBuffer *);
++    PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_ahb_properties;
++} hp_fg;
++
++static uint64_t hp_fg_now_ns(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
++}
++
++static bool hp_fg_import(struct dxgi_vk_swap_chain *chain, unsigned int i, uint64_t usage)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
++    VkDevice vk_device = chain->queue->device->vk_device;
++    VkAndroidHardwareBufferPropertiesANDROID props;
++    VkImportAndroidHardwareBufferInfoANDROID import;
++    VkExternalMemoryImageCreateInfo external;
++    VkMemoryDedicatedAllocateInfo dedicated;
++    VkBindImageMemoryInfo bind;
++    VkMemoryAllocateInfo alloc;
++    VkImageCreateInfo info;
++    hp_ahb_desc desc;
++    uint32_t type;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.width = hp_fg.width;
++    desc.height = hp_fg.height;
++    desc.layers = 1;
++    desc.format = 1; /* AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM */
++    desc.usage = usage | 0x100 | 0x200; /* GPU_SAMPLED_IMAGE | GPU_COLOR_OUTPUT */
++    if (hp_fg.ahb_allocate(&desc, &hp_fg.ahb[i]))
++    {
++        HP_FG_LOG("[fg] AHardwareBuffer_allocate failed (usage %#llx)", (unsigned long long)desc.usage);
++        return false;
++    }
++
++    memset(&external, 0, sizeof(external));
++    external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
++    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
++    memset(&info, 0, sizeof(info));
++    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
++    info.pNext = &external;
++    info.imageType = VK_IMAGE_TYPE_2D;
++    info.format = VK_FORMAT_R8G8B8A8_UNORM;
++    info.extent.width = hp_fg.width;
++    info.extent.height = hp_fg.height;
++    info.extent.depth = 1;
++    info.mipLevels = 1;
++    info.arrayLayers = 1;
++    info.samples = VK_SAMPLE_COUNT_1_BIT;
++    info.tiling = VK_IMAGE_TILING_OPTIMAL;
++    info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    if (VK_CALL(vkCreateImage(vk_device, &info, NULL, &hp_fg.image[i])) < 0)
++    {
++        HP_FG_LOG("[fg] vkCreateImage for the shared buffer failed");
++        return false;
++    }
++
++    memset(&props, 0, sizeof(props));
++    props.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID;
++    if (hp_fg.get_ahb_properties(vk_device, hp_fg.ahb[i], &props) < 0 || !props.memoryTypeBits)
++    {
++        HP_FG_LOG("[fg] vkGetAndroidHardwareBufferPropertiesANDROID failed");
++        return false;
++    }
++    for (type = 0; type < 32 && !(props.memoryTypeBits & (1u << type)); type++)
++        ;
++
++    memset(&dedicated, 0, sizeof(dedicated));
++    dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
++    dedicated.image = hp_fg.image[i];
++    memset(&import, 0, sizeof(import));
++    import.sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID;
++    import.pNext = &dedicated;
++    import.buffer = hp_fg.ahb[i];
++    memset(&alloc, 0, sizeof(alloc));
++    alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++    alloc.pNext = &import;
++    alloc.allocationSize = props.allocationSize;
++    alloc.memoryTypeIndex = type;
++    if (VK_CALL(vkAllocateMemory(vk_device, &alloc, NULL, &hp_fg.memory[i])) < 0)
++    {
++        HP_FG_LOG("[fg] importing the shared buffer failed");
++        return false;
++    }
++
++    memset(&bind, 0, sizeof(bind));
++    bind.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
++    bind.image = hp_fg.image[i];
++    bind.memory = hp_fg.memory[i];
++    return VK_CALL(vkBindImageMemory2(vk_device, 1, &bind)) >= 0;
++}
++
++static void hp_fg_teardown(void)
++{
++    const struct vkd3d_vk_device_procs *vk_procs;
++    VkDevice vk_device;
++    unsigned int i;
++
++    if (!hp_fg.chain)
++        return;
++    vk_procs = &hp_fg.chain->queue->device->vk_procs;
++    vk_device = hp_fg.chain->queue->device->vk_device;
++    for (i = 0; i < 6; i++)
++        if (hp_fg.fence_busy[i])
++            VK_CALL(vkWaitForFences(vk_device, 1, &hp_fg.fences[i], VK_TRUE, UINT64_MAX));
++    if (hp_fg.ctx >= 0 && hp_fg.destroy_context)
++    {
++        hp_fg.wait(hp_fg.ctx, 1000000000ull);
++        hp_fg.destroy_context(hp_fg.ctx);
++    }
++    hp_fg.ctx = -1;
++    for (i = 0; i < 3; i++)
++    {
++        VK_CALL(vkDestroyImage(vk_device, hp_fg.image[i], NULL));
++        VK_CALL(vkFreeMemory(vk_device, hp_fg.memory[i], NULL));
++        if (hp_fg.ahb[i])
++            hp_fg.ahb_release(hp_fg.ahb[i]);
++        hp_fg.image[i] = VK_NULL_HANDLE;
++        hp_fg.memory[i] = VK_NULL_HANDLE;
++        hp_fg.ahb[i] = NULL;
++    }
++    for (i = 0; i < 6; i++)
++    {
++        VK_CALL(vkDestroyFence(vk_device, hp_fg.fences[i], NULL));
++        hp_fg.fences[i] = VK_NULL_HANDLE;
++        hp_fg.fence_busy[i] = false;
++    }
++    for (i = 0; i < 2; i++)
++    {
++        VK_CALL(vkDestroySemaphore(vk_device, hp_fg.sem_ready[i], NULL));
++        VK_CALL(vkDestroySemaphore(vk_device, hp_fg.sem_done[i], NULL));
++        hp_fg.sem_ready[i] = hp_fg.sem_done[i] = VK_NULL_HANDLE;
++    }
++    VK_CALL(vkDestroySemaphore(vk_device, hp_fg.sem_copied, NULL));
++    hp_fg.sem_copied = VK_NULL_HANDLE;
++    hp_fg.done_pending = false;
++    VK_CALL(vkDestroyCommandPool(vk_device, hp_fg.pool, NULL));
++    hp_fg.pool = VK_NULL_HANDLE;
++    hp_fg.chain = NULL;
++    hp_fg.frames = 0;
++}
++
++static bool hp_fg_setup(struct dxgi_vk_swap_chain *chain)
++{
++    struct d3d12_device *device = chain->queue->device;
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkCommandBufferAllocateInfo cmd_info;
++    VkCommandPoolCreateInfo pool_info;
++    VkFenceCreateInfo fence_info;
++    struct AHardwareBuffer *outs[1];
++    static void *lib, *nw;
++    hp_bb_config_v2 config;
++    const char *e, *model, *dll;
++    char err[512], diag[512];
++    int lsfg;
++    hp_bb_info info;
++    int r;
++
++    e = getenv("HP_FG");
++    model = getenv("HP_FG_MODEL");
++    /* HP_FG_DLL: the player's own Lossless.dll (Lossless Scaling, Steam) -> Bloodframe's LSFG 3.1
++     * backend with the real Lossless Scaling shaders. Without it: the MAKO-FG model. HP_FG_BACKEND=1
++     * forces MAKO-FG. */
++    dll = getenv("HP_FG_DLL");
++    lsfg = dll && *dll && access(dll, R_OK) == 0 && !((e = getenv("HP_FG_BACKEND")) && atoi(e) == 1);
++    e = getenv("HP_FG");
++    if ((e && *e == '0') || (!lsfg && (!model || !*model)))
++        return false;
++    if (!device->vk_info.ANDROID_external_memory_android_hardware_buffer || !device->vk_info.KHR_external_semaphore_fd)
++    {
++        HP_FG_LOG("[fg] off: the Vulkan driver lacks AHardwareBuffer or sync fd sharing");
++        return false;
++    }
++
++    if (!lib)
++    {
++        if (!(lib = dlopen("libbloodframe.so", RTLD_NOW | RTLD_LOCAL)) ||
++                !(nw = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL)))
++        {
++            HP_FG_LOG("[fg] off: %s", dlerror());
++            lib = NULL;
++            return false;
++        }
++        hp_fg.init_v2 = dlsym(lib, "bb_lsfg_init_v2");
++        hp_fg.create_context = dlsym(lib, "bb_lsfg_create_context");
++        hp_fg.present = dlsym(lib, "bb_lsfg_present");
++        hp_fg.wait = dlsym(lib, "bb_lsfg_wait");
++        hp_fg.destroy_context = dlsym(lib, "bb_lsfg_destroy_context");
++        hp_fg.diagnostics = dlsym(lib, "bb_lsfg_diagnostics");
++        hp_fg.ahb_allocate = dlsym(nw, "AHardwareBuffer_allocate");
++        hp_fg.ahb_release = dlsym(nw, "AHardwareBuffer_release");
++        if (!hp_fg.init_v2 || !hp_fg.create_context || !hp_fg.present || !hp_fg.wait ||
++                !hp_fg.destroy_context || !hp_fg.ahb_allocate || !hp_fg.ahb_release)
++        {
++            HP_FG_LOG("[fg] off: missing symbols in libbloodframe.so or libnativewindow.so");
++            return false;
++        }
++
++        memset(&config, 0, sizeof(config));
++        config.struct_size = sizeof(config);
++        config.version = 2;
++        config.backend = lsfg ? 0 /* BB_LSFG_BACKEND_LSFG */ : 1 /* BB_LSFG_BACKEND_MAKO_EXPERIMENTAL */;
++        config.config.dll_path = lsfg ? dll : NULL;
++        config.config.vk_get_instance_proc_addr = (void *)device->vkd3d_instance->vk_global_procs.vkGetInstanceProcAddr;
++        memcpy(config.config.device_uuid, device->device_info.vulkan_1_1_properties.deviceUUID, 16);
++        memcpy(config.config.driver_uuid, device->device_info.vulkan_1_1_properties.driverUUID, 16);
++        /* Lossless: the quality model at full flow scale unless told otherwise */
++        config.config.flow_scale = (e = getenv("HP_FG_FLOW")) && *e ? atof(e) : (lsfg ? 1.0f : 0.75f);
++        config.config.performance = (e = getenv("HP_FG_PERF")) && *e ? atoi(e) : (lsfg ? 0 : 1);
++        config.config.generation_count = 1;
++        config.config.shared_format = VK_FORMAT_R8G8B8A8_UNORM;
++        config.config.fp16 = 1;
++        config.model_path = lsfg ? NULL : model;
++        HP_FG_LOG("[fg] backend %s, flow scale %.2f, %s model", lsfg ? "Lossless Scaling (LSFG 3.1)" : "MAKO-FG",
++                config.config.flow_scale, config.config.performance ? "performance" : "quality");
++        memset(&info, 0, sizeof(info));
++        if (hp_fg.init_v2(&config, &info, err, sizeof(err)))
++        {
++            HP_FG_LOG("[fg] off: bb_lsfg_init_v2: %s", err);
++            return false;
++        }
++        if (hp_fg.diagnostics && !hp_fg.diagnostics(diag, sizeof(diag)))
++            HP_FG_LOG("[fg] %s", diag);
++        /* The runtime stays up for the process; contexts come and go with the swapchain size. */
++        hp_fg_saved_info = info;
++    }
++
++    hp_fg.get_ahb_properties = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
++            VK_CALL(vkGetDeviceProcAddr(device->vk_device, "vkGetAndroidHardwareBufferPropertiesANDROID"));
++    hp_fg.get_semaphore_fd = (PFN_vkGetSemaphoreFdKHR)
++            VK_CALL(vkGetDeviceProcAddr(device->vk_device, "vkGetSemaphoreFdKHR"));
++    hp_fg.import_semaphore_fd = (PFN_vkImportSemaphoreFdKHR)
++            VK_CALL(vkGetDeviceProcAddr(device->vk_device, "vkImportSemaphoreFdKHR"));
++    if (!hp_fg.get_ahb_properties || !hp_fg.get_semaphore_fd || !hp_fg.import_semaphore_fd)
++        return false;
++
++    hp_fg.chain = chain;
++    hp_fg.width = chain->desc.Width;
++    hp_fg.height = chain->desc.Height;
++    hp_fg.ctx = -1;
++    if (!hp_fg_import(chain, 0, hp_fg_saved_info.input_ahb_usage) ||
++            !hp_fg_import(chain, 1, hp_fg_saved_info.input_ahb_usage) ||
++            !hp_fg_import(chain, 2, hp_fg_saved_info.output_ahb_usage))
++        return false;
++
++    outs[0] = hp_fg.ahb[HP_FG_OUT];
++    if ((r = hp_fg.create_context(hp_fg.ahb[0], hp_fg.ahb[1], outs, 1, hp_fg.width, hp_fg.height,
++            VK_FORMAT_R8G8B8A8_UNORM, err, sizeof(err))) < 0)
++    {
++        HP_FG_LOG("[fg] off: bb_lsfg_create_context: %s", err);
++        return false;
++    }
++    hp_fg.ctx = r;
++
++    memset(&pool_info, 0, sizeof(pool_info));
++    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
++    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++    pool_info.queueFamilyIndex = chain->queue->vkd3d_queue->vk_family_index;
++    if (VK_CALL(vkCreateCommandPool(device->vk_device, &pool_info, NULL, &hp_fg.pool)) < 0)
++        return false;
++    memset(&cmd_info, 0, sizeof(cmd_info));
++    cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++    cmd_info.commandPool = hp_fg.pool;
++    cmd_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++    cmd_info.commandBufferCount = 6;
++    if (VK_CALL(vkAllocateCommandBuffers(device->vk_device, &cmd_info, hp_fg.cmd)) < 0)
++        return false;
++    memset(&fence_info, 0, sizeof(fence_info));
++    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++    for (r = 0; r < 6; r++)
++        if (VK_CALL(vkCreateFence(device->vk_device, &fence_info, NULL, &hp_fg.fences[r])) < 0)
++            return false;
++    {
++        VkExportSemaphoreCreateInfo export_info;
++        VkSemaphoreCreateInfo sem_info;
++
++        memset(&sem_info, 0, sizeof(sem_info));
++        sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
++        for (r = 0; r < 2; r++)
++            if (VK_CALL(vkCreateSemaphore(device->vk_device, &sem_info, NULL, &hp_fg.sem_ready[r])) < 0 ||
++                    VK_CALL(vkCreateSemaphore(device->vk_device, &sem_info, NULL, &hp_fg.sem_done[r])) < 0)
++                return false;
++        memset(&export_info, 0, sizeof(export_info));
++        export_info.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
++        export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++        sem_info.pNext = &export_info;
++        if (VK_CALL(vkCreateSemaphore(device->vk_device, &sem_info, NULL, &hp_fg.sem_copied)) < 0)
++            return false;
++    }
++
++    HP_FG_LOG("[fg] frame generation on: %ux%u, %s", hp_fg.width, hp_fg.height, lsfg ? dll : model);
++    return true;
++}
++
++static void hp_fg_barrier(const struct vkd3d_vk_device_procs *vk_procs, VkCommandBuffer cmd, VkImage image,
++        VkImageLayout old_layout, VkImageLayout new_layout, uint32_t src_family, uint32_t dst_family,
++        VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
++{
++    VkImageMemoryBarrier2 barrier;
++    VkDependencyInfo dep;
++
++    memset(&barrier, 0, sizeof(barrier));
++    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
++    barrier.srcStageMask = src_stage;
++    barrier.srcAccessMask = src_access;
++    barrier.dstStageMask = dst_stage;
++    barrier.dstAccessMask = dst_access;
++    barrier.oldLayout = old_layout;
++    barrier.newLayout = new_layout;
++    barrier.srcQueueFamilyIndex = src_family;
++    barrier.dstQueueFamilyIndex = dst_family;
++    barrier.image = image;
++    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    barrier.subresourceRange.levelCount = 1;
++    barrier.subresourceRange.layerCount = 1;
++    memset(&dep, 0, sizeof(dep));
++    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++    dep.imageMemoryBarrierCount = 1;
++    dep.pImageMemoryBarriers = &barrier;
++    VK_CALL(vkCmdPipelineBarrier2(cmd, &dep));
++}
++
++static VkCommandBuffer hp_fg_begin(struct dxgi_vk_swap_chain *chain, unsigned int i)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
++    VkCommandBufferBeginInfo begin;
++
++    VK_CALL(vkResetCommandBuffer(hp_fg.cmd[i], 0));
++    memset(&begin, 0, sizeof(begin));
++    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    VK_CALL(vkBeginCommandBuffer(hp_fg.cmd[i], &begin));
++    return hp_fg.cmd[i];
++}
++
++/* Submits on the swapchain's queue, after everything the game submitted, without waiting on the CPU.
++ * wait/signal are optional binary semaphores. */
++static bool hp_fg_submit(struct dxgi_vk_swap_chain *chain, unsigned int i, VkSemaphore wait, VkSemaphore signal)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
++    VkSemaphoreSubmitInfo wait_info, signal_info[2];
++    VkCommandBufferSubmitInfo cmd_info;
++    VkSubmitInfo2 submit;
++    VkQueue vk_queue;
++    VkResult vr;
++
++    VK_CALL(vkEndCommandBuffer(hp_fg.cmd[i]));
++    memset(&cmd_info, 0, sizeof(cmd_info));
++    cmd_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
++    cmd_info.commandBuffer = hp_fg.cmd[i];
++    memset(&wait_info, 0, sizeof(wait_info));
++    wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
++    wait_info.semaphore = wait;
++    wait_info.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    memset(signal_info, 0, sizeof(signal_info));
++    signal_info[0].sType = signal_info[1].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
++    signal_info[0].stageMask = signal_info[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    signal_info[1].semaphore = signal;
++    memset(&submit, 0, sizeof(submit));
++    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++    submit.waitSemaphoreInfoCount = wait ? 1 : 0;
++    submit.pWaitSemaphoreInfos = &wait_info;
++    submit.commandBufferInfoCount = 1;
++    submit.pCommandBufferInfos = &cmd_info;
++    submit.signalSemaphoreInfoCount = signal ? 2 : 1;
++    submit.pSignalSemaphoreInfos = signal_info;
++
++    vk_queue = vkd3d_queue_acquire(chain->queue->vkd3d_queue);
++    /* Same bookkeeping as the swapchain blit: an external submission on vkd3d's queue. */
++    signal_info[0].semaphore = chain->queue->vkd3d_queue->submission_timeline;
++    signal_info[0].value = ++chain->queue->vkd3d_queue->submission_timeline_count;
++    vr = VK_CALL(vkQueueSubmit2(vk_queue, 1, &submit, hp_fg.fences[i]));
++    vkd3d_queue_release(chain->queue->vkd3d_queue);
++    if (vr < 0)
++    {
++        HP_FG_LOG("[fg] submit failed, vr %d", vr);
++        return false;
++    }
++    hp_fg.fence_busy[i] = true;
++    return true;
++}
++
++/* Takes ownership of fd: Vulkan owns it once the import succeeds. */
++static bool hp_fg_import_fd(struct dxgi_vk_swap_chain *chain, VkSemaphore semaphore, int fd)
++{
++    VkImportSemaphoreFdInfoKHR info;
++
++    memset(&info, 0, sizeof(info));
++    info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
++    info.semaphore = semaphore;
++    info.flags = VK_SEMAPHORE_IMPORT_TEMPORARY_BIT;
++    info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++    info.fd = fd;
++    if (hp_fg.import_semaphore_fd(chain->queue->device->vk_device, &info) < 0)
++    {
++        close(fd);
++        return false;
++    }
++    return true;
++}
++
++static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chain, uint64_t present_count,
++        unsigned int retry_counter);
++
++/* Runs on the present task before the real frame's present iteration. Nothing here waits for the GPU:
++ * the steps hand off to each other through semaphores and sync fds. */
++static void hp_fg_frame(struct dxgi_vk_swap_chain *chain, uint64_t present_count)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
++    VkDevice vk_device = chain->queue->device->vk_device;
++    uint32_t family = chain->queue->vkd3d_queue->vk_family_index;
++    unsigned int slot, set, generate, i;
++    uint64_t now, dt, t_gen, t_target, t_fence, t_copy, t_export, t_bb, t_end;
++    VkSemaphore wait_ready = VK_NULL_HANDLE;
++    VkSemaphoreGetFdInfoKHR get_fd;
++    struct d3d12_resource *user;
++    struct timespec ts;
++    hp_bb_present out;
++    VkCommandBuffer cmd;
++    int in_fd = -1;
++    char err[256];
++    VkImageBlit blit;
++    bool first;
++
++    if (hp_fg.state < 0)
++        return;
++    if (hp_fg.chain && (hp_fg.chain != chain || hp_fg.width != chain->desc.Width || hp_fg.height != chain->desc.Height))
++        hp_fg_teardown();
++    if (!hp_fg.chain)
++    {
++        hp_fg.ctx = -1;
++        if (!hp_fg_setup(chain))
++        {
++            hp_fg_teardown();
++            hp_fg.state = -1;
++            return;
++        }
++        hp_fg.state = 1;
++    }
++
++    user = chain->user.backbuffers[chain->request.user_index];
++    if (vkd3d_atomic_uint32_load_explicit(&user->initial_layout_transition, vkd3d_memory_order_relaxed) != 0)
++        return;
++
++    now = hp_fg_now_ns();
++    dt = hp_fg.last_real_ns ? now - hp_fg.last_real_ns : 0;
++    hp_fg.last_real_ns = now;
++    if (dt && dt < 200000000ull)
++        hp_fg.interval_ns = hp_fg.interval_ns ? (hp_fg.interval_ns * 7 + dt) / 8 : dt;
++
++    /* Command buffers of two frames ago: long finished in practice. */
++    set = (hp_fg.frames & 1) * 3;
++    for (i = set; i < set + 3; i++)
++        if (hp_fg.fence_busy[i])
++        {
++            VK_CALL(vkWaitForFences(vk_device, 1, &hp_fg.fences[i], VK_TRUE, UINT64_MAX));
++            VK_CALL(vkResetFences(vk_device, 1, &hp_fg.fences[i]));
++            hp_fg.fence_busy[i] = false;
++        }
++
++    t_fence = hp_fg_now_ns();
++
++    /* 1. The real frame into the input buffer Bloodframe reads next, once Bloodframe is done with the
++     * previous pair. */
++    slot = hp_fg.frames & 1;
++    first = hp_fg.frames < 2;
++    cmd = hp_fg_begin(chain, set + 0);
++    hp_fg_barrier(vk_procs, cmd, hp_fg.image[slot], first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
++            VK_IMAGE_LAYOUT_GENERAL, first ? VK_QUEUE_FAMILY_IGNORED : VK_QUEUE_FAMILY_EXTERNAL,
++            first ? VK_QUEUE_FAMILY_IGNORED : family, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
++            VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
++    hp_fg_barrier(vk_procs, cmd, user->res.vk_image, user->common_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++            VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++    memset(&blit, 0, sizeof(blit));
++    blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    blit.srcSubresource.layerCount = 1;
++    blit.dstSubresource = blit.srcSubresource;
++    blit.srcOffsets[1].x = blit.dstOffsets[1].x = (int)hp_fg.width;
++    blit.srcOffsets[1].y = blit.dstOffsets[1].y = (int)hp_fg.height;
++    blit.srcOffsets[1].z = blit.dstOffsets[1].z = 1;
++    VK_CALL(vkCmdBlitImage(cmd, user->res.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++            hp_fg.image[slot], VK_IMAGE_LAYOUT_GENERAL, 1, &blit, VK_FILTER_NEAREST));
++    hp_fg_barrier(vk_procs, cmd, user->res.vk_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, user->common_layout,
++            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_NONE,
++            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE);
++    hp_fg_barrier(vk_procs, cmd, hp_fg.image[slot], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++            family, VK_QUEUE_FAMILY_EXTERNAL, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
++    if (!hp_fg_submit(chain, set + 0, hp_fg.done_pending ? hp_fg.sem_done[slot ^ 1] : VK_NULL_HANDLE, hp_fg.sem_copied))
++        goto fail;
++    hp_fg.done_pending = false;
++    t_copy = hp_fg_now_ns();
++    memset(&get_fd, 0, sizeof(get_fd));
++    get_fd.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
++    get_fd.semaphore = hp_fg.sem_copied;
++    get_fd.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++    if (hp_fg.get_semaphore_fd(vk_device, &get_fd, &in_fd) < 0)
++    {
++        HP_FG_LOG("[fg] off: could not export the copy's sync fd");
++        goto fail;
++    }
++
++    t_export = hp_fg_now_ns();
++
++    /* 2. Bloodframe: the frame halfway between the previous real frame and this one. Skipped across
++     * long gaps (loading, hitches), where the two frames have little to do with each other. */
++    generate = hp_fg.frames >= 1 && dt && dt < 100000000ull;
++    if (hp_fg.present(hp_fg.ctx, in_fd, generate, &out, err, sizeof(err)))
++    {
++        HP_FG_LOG("[fg] off: bb_lsfg_present: %s", err);
++        goto fail;
++    }
++    for (i = 1; i < 3; i++)
++        if (out.out_ready_fd[i] >= 0)
++            close(out.out_ready_fd[i]);
++    if (out.batch_complete_fd >= 0)
++        hp_fg.done_pending = hp_fg_import_fd(chain, hp_fg.sem_done[slot], out.batch_complete_fd);
++    if (out.out_ready_fd[0] >= 0)
++    {
++        if (generate && hp_fg_import_fd(chain, hp_fg.sem_ready[slot], out.out_ready_fd[0]))
++            wait_ready = hp_fg.sem_ready[slot];
++        else if (!generate)
++            close(out.out_ready_fd[0]);
++    }
++    if (!hp_fg.done_pending && out.batch_complete_fd < 0 && !out.gpu_synced)
++        ; /* the call already waited */
++    else if (generate && !wait_ready && out.out_ready_fd[0] >= 0)
++        hp_fg.wait(hp_fg.ctx, 200000000ull); /* import failed: fall back to waiting */
++    hp_fg.frames++;
++    if (!generate)
++        return;
++    t_bb = hp_fg_now_ns();
++
++    /* 3. Show the generated frame through the normal present path, reading our buffer. The take-over
++     * waits on the GPU for Bloodframe's output; the blit's barrier (BLIT stage) chains after it. */
++    cmd = hp_fg_begin(chain, set + 1);
++    hp_fg_barrier(vk_procs, cmd, hp_fg.image[HP_FG_OUT], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++            VK_QUEUE_FAMILY_EXTERNAL, family, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE,
++            VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
++    if (!hp_fg_submit(chain, set + 1, wait_ready, VK_NULL_HANDLE))
++        goto fail;
++    hp_fg_src_image = hp_fg.image[HP_FG_OUT];
++    dxgi_vk_swap_chain_present_iteration(chain, present_count, 0);
++    hp_fg_src_image = VK_NULL_HANDLE;
++    t_gen = hp_fg_now_ns();
++    cmd = hp_fg_begin(chain, set + 2);
++    hp_fg_barrier(vk_procs, cmd, hp_fg.image[HP_FG_OUT], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
++            family, VK_QUEUE_FAMILY_EXTERNAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_NONE,
++            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
++    if (!hp_fg_submit(chain, set + 2, VK_NULL_HANDLE, VK_NULL_HANDLE))
++        goto fail;
++
++    hp_fg.stat_gen++;
++    hp_fg.stat_fg_ns += t_gen - now;
++    hp_fg.stat_step_ns[0] += t_fence - now;
++    hp_fg.stat_step_ns[1] += t_copy - t_fence;
++    hp_fg.stat_step_ns[2] += t_export - t_copy;
++    hp_fg.stat_step_ns[3] += t_bb - t_export;
++    hp_fg.stat_step_ns[4] += t_gen - t_bb;
++    if (!hp_fg.stat_t0)
++        hp_fg.stat_t0 = now;
++    if (now - hp_fg.stat_t0 >= 10000000000ull)
++    {
++        HP_FG_LOG("[fg] %.1f generated frames/s, %.1f ms of present-thread work each, real frame interval %.1f ms",
++                hp_fg.stat_gen * 1e9 / (double)(now - hp_fg.stat_t0), hp_fg.stat_fg_ns / 1e6 / hp_fg.stat_gen,
++                hp_fg.interval_ns / 1e6);
++        HP_FG_LOG("[fg] ms per frame: fences %.1f, copy %.1f, export %.1f, bloodframe %.1f, present %.1f, pacing %.1f (cut short %llu of %llu)",
++                hp_fg.stat_step_ns[0] / 1e6 / hp_fg.stat_gen, hp_fg.stat_step_ns[1] / 1e6 / hp_fg.stat_gen,
++                hp_fg.stat_step_ns[2] / 1e6 / hp_fg.stat_gen, hp_fg.stat_step_ns[3] / 1e6 / hp_fg.stat_gen,
++                hp_fg.stat_step_ns[4] / 1e6 / hp_fg.stat_gen, hp_fg.stat_step_ns[5] / 1e6 / hp_fg.stat_gen,
++                (unsigned long long)hp_fg.stat_early, (unsigned long long)hp_fg.stat_gen);
++        memset(hp_fg.stat_step_ns, 0, sizeof(hp_fg.stat_step_ns));
++        hp_fg.stat_early = 0;
++        hp_fg.stat_t0 = now;
++        hp_fg.stat_gen = 0;
++        hp_fg.stat_fg_ns = 0;
++    }
++
++    /* 4. Pace: the real frame half an interval after the previous real one's slot. Never hold the game
++     * up: the interval includes this very wait, so a fixed sleep feeds itself (36 ms of work + 40 ms of
++     * sleep turned 23 fps into 12.5). The target counts from the frame's arrival, and the wait ends as
++     * soon as the game has queued its next frame. HP_FG_PACE=0 turns the wait off. */
++    {
++        static bool pace_read;
++        int pace;
++        const char *e;
++
++        if (!pace_read && (e = getenv("HP_FG_PACE")) && *e)
++            hp_fg_pace_mode = atoi(e);
++        pace_read = true;
++        pace = hp_fg_pace_mode;
++        t_target = min(t_gen + min(hp_fg.interval_ns / 2, 40000000ull), now + hp_fg.interval_ns * 3 / 4);
++        if (pace == 2)
++        {
++            hp_defer_due_ns = t_target; /* the caller presents the real frame through hp_defer_worker */
++            return;
++        }
++        vkd3d_atomic_uint32_store_explicit(&chain->queue->hp_phase, 4, vkd3d_memory_order_relaxed);
++        while (pace && (t_end = hp_fg_now_ns()) < t_target)
++        {
++            if (vkd3d_atomic_uint64_load_explicit(&chain->user.present_count, vkd3d_memory_order_relaxed) > present_count)
++            {
++                hp_fg.stat_early++;
++                break;
++            }
++            t_end = min(t_end + 1000000ull, t_target);
++            ts.tv_sec = t_end / 1000000000ull;
++            ts.tv_nsec = t_end % 1000000000ull;
++            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
++        }
++        vkd3d_atomic_uint32_store_explicit(&chain->queue->hp_phase, 3, vkd3d_memory_order_relaxed);
++        hp_fg.stat_step_ns[5] += hp_fg_now_ns() - t_gen;
++    }
++    return;
++
++fail:
++    hp_fg_src_image = VK_NULL_HANDLE;
++    hp_fg_teardown();
++    hp_fg.state = -1;
++}
++#else
++static void hp_fg_frame(struct dxgi_vk_swap_chain *chain, uint64_t present_count) {}
++#endif
++
++#ifdef __ANDROID__
++/* hp: who keeps the GPU waiting. For a few seconds a thread looks every 0.25 ms whether any queue still has unfinished
++ * work; if none has, the time goes to whatever the submission thread and the game are doing at that moment. */
++int hp_vkd3d_sem_waiters(HANDLE h);
++
++static void *hp_tl_worker(void *arg)
++{
++    static const char *const names[] = { "queue thread waits for the game's work", "game waits for a free frame",
++            "queue thread waits on a fence", "queue thread submits", "queue thread presents", "queue thread sleeps for frame pacing" };
++    struct dxgi_vk_swap_chain *chain = arg;
++    struct d3d12_command_queue *queue = chain->queue;
++    const struct vkd3d_vk_device_procs *vk_procs = &queue->device->vk_procs;
++    uint64_t t0 = hp_fg_now_ns(), last = t0, now, end, idle = 0, held = 0, spent[6] = {0}, value;
++    uint64_t frames0 = chain->user.present_count, frames;
++    unsigned int i, j, k, runs = 0, what;
++    bool pending, was_idle = false;
++    struct timespec ts;
++
++    vkd3d_set_thread_name("hp-timeline");
++    end = t0 + hp_tl_seconds * 1000000000ull;
++    do
++    {
++        ts.tv_sec = 0;
++        ts.tv_nsec = 250000;
++        nanosleep(&ts, NULL);
++        pending = false;
++        for (i = 0; i < VKD3D_QUEUE_FAMILY_COUNT && !pending; i++)
++        {
++            struct vkd3d_queue_family_info *family = queue->device->queue_families[i];
++            for (j = 0; family && j < family->queue_count && !pending; j++)
++            {
++                struct vkd3d_queue *q = family->queues[j];
++                /* The count is read first: work submitted in between only makes the queue look less busy for one look. */
++                uint64_t count = *(volatile uint64_t *)&q->submission_timeline_count;
++                if (count && VK_CALL(vkGetSemaphoreCounterValue(queue->device->vk_device, q->submission_timeline, &value)) == VK_SUCCESS)
++                    pending = value < count;
++            }
++        }
++        now = hp_fg_now_ns();
++        k = vkd3d_atomic_uint32_load_explicit(&queue->hp_phase, vkd3d_memory_order_relaxed);
++        /* work the game has handed over while the submission thread sleeps */
++        if (k == 4 && *(volatile size_t *)&queue->submissions_count)
++            held += now - last;
++        if (!pending)
++        {
++            what = k ? k + 1 : (chain->frame_latency_event.guest && hp_vkd3d_sem_waiters(chain->frame_latency_event.guest)) ? 1 : 0;
++            spent[min(what, 5u)] += now - last;
++            idle += now - last;
++            runs += !was_idle;
++        }
++        was_idle = !pending;
++        last = now;
++    } while (now < end && !hp_tl_stop);
++
++    frames = max(chain->user.present_count - frames0, 1ull);
++    HP_FG_LOG("[tl] %.1f real fps, %.2f ms a frame, GPU without work %.2f ms of it (%.1f gaps a frame), pace mode %d, extra latency %d",
++            frames * 1e9 / (double)(now - t0), (now - t0) / 1e6 / frames, idle / 1e6 / frames, (double)runs / frames,
++            hp_fg_pace_mode, hp_extra_latency);
++    for (i = 0; i < 6; i++)
++        HP_FG_LOG("[tl]   %.2f ms: %s", spent[i] / 1e6 / frames, names[i]);
++    HP_FG_LOG("[tl]   (work in line behind the pacing sleep: %.2f ms a frame)", held / 1e6 / frames);
++    hp_tl_seconds = 0;
++    return NULL;
++}
++
++/* Any thread. The next present starts the measurement. */
++static _Atomic int hp_tl_request;
++void hp_present_timeline(int seconds)
++{
++    if (seconds > 0 && seconds <= 60)
++        hp_tl_request = seconds;
++}
++
++/* Submission thread. */
++static void hp_tl_poll(struct dxgi_vk_swap_chain *chain)
++{
++    pthread_t thread;
++
++    if (!hp_tl_request || hp_tl_seconds)
++        return;
++    hp_tl_seconds = hp_tl_request;
++    hp_tl_request = 0;
++    if (pthread_create(&thread, NULL, hp_tl_worker, chain))
++        hp_tl_seconds = 0;
++    else
++        pthread_detach(thread);
++}
++#endif
++
+ static void dxgi_vk_swap_chain_present_callback(void *chain_)
+ {
+     const struct dxgi_vk_swap_chain_present_request *next_request;
+     struct dxgi_vk_swap_chain *chain = chain_;
+     uint64_t next_present_count;
++
++#ifdef __ANDROID__
++    {
++        /* The previous real frame first: the swapchain is only touched by one thread at a time. */
++        VkResult vr = hp_defer_join(chain);
++        VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
++        if (vr == VK_ERROR_SURFACE_LOST_KHR)
++            chain->present.is_surface_lost = true;
++        if (vr < 0 || (vr == VK_SUBOPTIMAL_KHR && dxgi_vk_swap_chain_suboptimal_needs_recreation(chain)))
++            chain->present.force_swapchain_recreation = true;
++        if (vr < 0)
++            dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
++        hp_defer_due_ns = 0;
++        hp_tl_poll(chain);
++    }
++#endif
+ 
+     next_present_count = chain->present.present_count + 1;
+     next_request = &chain->request_ring[next_present_count % ARRAY_SIZE(chain->request_ring)];
+@@ -3174,9 +4188,15 @@
+     chain->present.present_id_valid = false;
+     chain->present.present_target_enabled = false;
+ 
++    /* hp: a generated frame first, if frame generation is on. */
++    hp_fg_frame(chain, next_present_count);
++
+     /* A present iteration may or may not render to backbuffer. We'll apply best effort here.
+      * Forward progress must be ensured, so if we cannot get anything on-screen in a reasonable amount of retries, ignore it. */
+     dxgi_vk_swap_chain_present_iteration(chain, next_present_count, 0);
++#ifdef __ANDROID__
++    hp_defer_due_ns = 0;
++#endif
+ 
+     /* When this is signalled, lets main thread know that it's safe to free user buffers.
+      * Signal this just once on the outside since we might have retries, which complicates command buffer recycling. */
+@@ -3642,7 +4662,19 @@
+ 
+         if (vkd3d_native_sync_handle_is_valid(chain->frame_latency_event))
+         {
+-            if ((previous_semaphore = vkd3d_native_sync_handle_release(chain->frame_latency_event, 1)) >= 0)
++            unsigned int releases = 1;
++#ifdef __ANDROID__
++            /* hp: one more release lets the game start one more frame ahead; one fewer takes it back. */
++            static int given;
++            int want = hp_extra_latency;
++            if (want > given)
++                releases = 2, given++;
++            else if (want < given)
++                releases = 0, given--;
++#endif
++            if (!releases)
++                ;
++            else if ((previous_semaphore = vkd3d_native_sync_handle_release(chain->frame_latency_event, releases)) >= 0)
+             {
+                 /* Some applications can keep using MaxLatency of 1,
+                  * but just avoid acquiring the semaphore a few times to achieve higher latency.
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -137,6 +137,10 @@
+     bool KHR_ray_tracing_position_fetch;
+     bool KHR_fragment_shader_barycentric;
+     bool KHR_external_memory_win32;
++    /* hp: frame generation shares images with libbloodframe as AHardwareBuffers */
++    bool ANDROID_external_memory_android_hardware_buffer;
++    bool EXT_queue_family_foreign;
++    bool KHR_external_semaphore_fd;
+     bool KHR_external_semaphore_win32;
+     bool KHR_present_wait2;
+     bool KHR_present_id2;
+@@ -870,7 +874,13 @@
+     VkDeviceMemory vk_memory;
+     uint32_t vk_memory_type;
+     VkDeviceSize size;
+-};
++    uint32_t hp_tag; /* hp: what the memory is for (hp_mem_tag at allocation time) */
++};
++
++/* hp: label for the device memory allocated on this thread right now (see hp_mem_track). */
++extern __thread int hp_mem_tag;
++enum { HP_TAG_OTHER, HP_TAG_HEAP_BUF, HP_TAG_HEAP_TEX, HP_TAG_HEAP_RTDS, HP_TAG_HEAP_MIXED,
++       HP_TAG_COMMITTED_RTDS, HP_TAG_COMMITTED_TEX, HP_TAG_COMMITTED_BUF, HP_TAG_DESC_HEAP, HP_TAG_INTERNAL, HP_TAG_COUNT };
+ 
+ struct vkd3d_memory_allocation
+ {
+@@ -1052,6 +1062,11 @@
+ 
+     priority_info priority;
+ 
++    /* hp: buffer-heap occupancy (hp_heap_occupancy): 1 + D3D12 heap type for buffer-only heaps, else 0;
++     * the highest offset+size any placed buffer reached, and bytes of placed buffers alive now. */
++    uint32_t hp_kind;
++    uint64_t hp_hwm, hp_live;
++
+ #ifdef VKD3D_ENABLE_BREADCRUMBS
+     struct d3d12_heap_resource_placement *placements;
+     size_t placements_count;
+@@ -1066,6 +1081,7 @@
+ 
+ HRESULT d3d12_heap_create(struct d3d12_device *device, const D3D12_HEAP_DESC *desc,
+         void *host_address, struct d3d12_heap **heap);
++void hp_heap_placed(struct d3d12_heap *heap, uint64_t offset, uint64_t size, int add);
+ HRESULT d3d12_device_validate_custom_heap_type(struct d3d12_device *device,
+         const D3D12_HEAP_PROPERTIES *heap_properties);
+ 
+@@ -1185,6 +1201,9 @@
+     LONG internal_refcount;
+ 
+     D3D12_RESOURCE_DESC1 desc;
++    /* hp: placed buffer counted in its heap's occupancy (hp_heap_placed) */
++    bool hp_placed_counted;
++    uint64_t hp_placed_offset;
+     D3D12_HEAP_PROPERTIES heap_properties;
+     D3D12_HEAP_FLAGS heap_flags;
+     UINT64 placed_alignment;
+@@ -2434,6 +2453,14 @@
+     bool pso_is_loaded_from_cached_blob;
+     bool pso_is_fully_dynamic;
+ 
++    /* hp: idle pipeline unloading, see hp_pso_* at the end of state.c.
++     * hp_slot is the registry index + 1, 0 when the PSO is not managed. */
++    uint32_t hp_last_use;
++    uint32_t hp_slot;
++    uint32_t hp_dxbc_mask; /* stages spilled as DXBC (built from shader identifiers) */
++    uint64_t hp_spill_off[VKD3D_MAX_SHADER_STAGES];
++    uint32_t hp_spill_size[VKD3D_MAX_SHADER_STAGES];
++
+     struct vkd3d_private_store private_store;
+     struct d3d_destruction_notifier destruction_notifier;
+ 
+@@ -2548,6 +2575,11 @@
+ VkPipeline d3d12_pipeline_state_get_pipeline(struct d3d12_pipeline_state *state,
+         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
+         uint32_t *dynamic_state_flags);
++void hp_pso_register(struct d3d12_pipeline_state *state);
++void hp_pso_unregister(struct d3d12_pipeline_state *state);
++void hp_pso_touch(struct d3d12_pipeline_state *state);
++void hp_pso_sweep(void);
++void hp_pso_disable(void);
+ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_state *state,
+         const struct vkd3d_pipeline_key *key, const struct vkd3d_format *dsv_format,
+         VkPipelineCache vk_cache, VkGraphicsPipelineLibraryFlagsEXT library_flags, uint32_t *dynamic_state_flags);
+@@ -3449,6 +3481,7 @@
+     d3d12_command_list_iface ID3D12GraphicsCommandList_iface;
+     d3d12_command_list_vkd3d_ext_iface ID3D12GraphicsCommandListExt_iface;
+     LONG refcount;
++    uint32_t hp_exec_count; /* hp: executions since the last Reset (probe for re-executed lists) */
+ 
+     D3D12_COMMAND_LIST_TYPE type;
+     VkQueueFlags vk_queue_flags;
+@@ -3963,6 +3996,7 @@
+     bool serializing_semaphore_signaled;
+ 
+     uint32_t inflight_submissions;
++    uint32_t hp_phase; /* hp: what the submission thread is doing, see hp_tl_worker */
+ 
+     struct
+     {

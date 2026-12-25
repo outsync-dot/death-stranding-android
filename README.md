@@ -8,8 +8,17 @@ Code recompiled from your copy, the app icon (taken from `ds.exe`) and APKs cont
 
 ## Download
 An early test version is under [Releases](https://github.com/outsync-dot/death-stranding-android/releases) (`DeathStranding-Android-Public-<version>.apk`).
-It has only been tested on a Retroid Pocket 6 (Snapdragon 8 Gen 2, 8 GB RAM, Android 13). You need your own Steam copy, and about
+Tested on a Retroid Pocket 6 (Snapdragon 8 Gen 2, 8 GB RAM, Android 13). On a Galaxy Z Fold8 (Adreno 840, Android 17) the game starts
+with a Turnip driver, but it has not been played there yet. Other devices are untested. You need your own Steam copy, and about
 80 GB of free space for it. The app contains no game files. For non-commercial use only, because of MAKO FG's licence.
+
+## Report a problem
+Both are under **Settings > Advanced**:
+1. **Check graphics driver** shows whether the game can start on your driver. It needs no game files.
+2. **Export log** writes one text file with the driver report, the logs of the last two runs and how the app last ended.
+
+Attach that file to an [issue](https://github.com/outsync-dot/death-stranding-android/issues) and name your device and driver. The app
+takes Steam IDs out of the file, but read through it before you post it.
 
 ## Steam sign-in
 The game only starts for people who own it on Steam. On the first start the app shows a QR code; approve it in the Steam app

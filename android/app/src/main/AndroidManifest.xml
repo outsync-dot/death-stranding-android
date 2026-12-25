@@ -43,6 +43,10 @@
             android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true" />
         <service
+            android:name=".DriverCheck"
+            android:process=":check"
+            android:exported="false" />
+        <service
             android:name=".RecompileService"
             android:exported="false"
             android:foregroundServiceType="specialUse">
