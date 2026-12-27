@@ -2512,6 +2512,25 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// x86 float to signed integer: too large, or NaN, gives the lowest integer (`0x8000...`), where ARM (and Cranelift's
+    /// `_sat`) would give the highest one or 0. The game relies on it: a grid loop `for x in lo..=hi` never ended (0.1.35).
+    /// Too small already ends at the lowest integer.
+    pub(crate) fn cvt_x86_int(&mut self, to: types::Type, fv: Value) -> Value {
+        let sat = self.b.ins().fcvt_to_sint_sat(to, fv);
+        let ft = self.b.func.dfg.value_type(fv);
+        let lane = to.lane_type();
+        let (lim, low) = if lane == types::I64 { (9223372036854775808.0f64, i64::MIN) } else { (2147483648.0, 0x8000_0000) };
+        let lim = if ft.lane_type() == types::F64 { self.b.ins().f64const(lim) } else { self.b.ins().f32const(lim as f32) };
+        let low = self.b.ins().iconst(lane, low);
+        if to.is_vector() {
+            let (lim, low) = (self.b.ins().splat(ft, lim), self.b.ins().splat(to, low));
+            let ok = self.b.ins().fcmp(FloatCC::LessThan, fv, lim);
+            return self.b.ins().bitselect(ok, sat, low);
+        }
+        let ok = self.b.ins().fcmp(FloatCC::LessThan, fv, lim);
+        self.b.ins().select(ok, sat, low)
+    }
+
     pub(crate) fn load_scalar_f64(&mut self, ins: &Instruction, op: u32) -> Value {
         if ins.op_kind(op) == OpKind::Register {
             self.read_xmm_lane(xmm_index(ins.op_register(op)).unwrap(), types::F64X2, 0)
@@ -4161,9 +4180,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let fv = if is_round { self.b.ins().nearest(fv) } else { fv };
                 let dw = self.op_size(ins, 0);
                 let iv = if dw == 8 {
-                    self.b.ins().fcvt_to_sint_sat(types::I64, fv)
+                    self.cvt_x86_int(types::I64, fv)
                 } else {
-                    let i32v = self.b.ins().fcvt_to_sint_sat(types::I32, fv);
+                    let i32v = self.cvt_x86_int(types::I32, fv);
                     self.b.ins().uextend(types::I64, i32v)
                 };
                 self.write_op(ins, 0, iv, dw);
@@ -4314,7 +4333,7 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 } else {
                     let fv = self.load_xmm_v128(ins, 1, types::F32X4);
                     let fv2 = if m == Mnemonic::Cvtps2dq { self.b.ins().nearest(fv) } else { fv };
-                    self.b.ins().fcvt_to_sint_sat(types::I32X4, fv2)
+                    self.cvt_x86_int(types::I32X4, fv2)
                 };
                 self.write_xmm(d_idx, rv);
                 return Ok(false);
@@ -4577,8 +4596,8 @@ impl<'a, 'b> Lowerer<'a, 'b> {
                 let sv2 = if m == Mnemonic::Cvtpd2dq { self.b.ins().nearest(sv) } else { sv };
                 let d0 = self.b.ins().extractlane(sv2, 0);
                 let d1 = self.b.ins().extractlane(sv2, 1);
-                let i0 = self.b.ins().fcvt_to_sint_sat(types::I32, d0);
-                let i1 = self.b.ins().fcvt_to_sint_sat(types::I32, d1);
+                let i0 = self.cvt_x86_int(types::I32, d0);
+                let i1 = self.cvt_x86_int(types::I32, d1);
                 let v0 = self.b.ins().scalar_to_vector(types::I32X4, i0);
                 let v = self.b.ins().insertlane(v0, i1, 1);
                 let d_idx = xmm_index(ins.op0_register()).unwrap();
@@ -5608,6 +5627,22 @@ mod tests {
             ("vshufps dst==src2", |a| a.vshufps(xmm1, xmm2, xmm1, 0x4E)),
             ("vminss / vmaxps alias", |a| { a.vminss(xmm1, xmm2, xmm3)?; a.vmaxps(xmm4, xmm5, xmm4) }),
             ("vcvtss2sd / vcvtsd2ss", |a| { a.vcvtss2sd(xmm1, xmm2, xmm3)?; a.vcvtsd2ss(xmm4, xmm5, xmm6) }),
+            // too large, too small and not a number: 0x8000... on x86
+            ("cvt out of range f32", |a| {
+                for (k, v) in [0x7F00_0000u32, 0xFF00_0000, 0x7FC0_0000, 0x7F80_0000].into_iter().enumerate() { a.mov(dword_ptr(rcx + 4 * k as i32), v as i32)?; }
+                a.vmovups(xmm1, xmmword_ptr(rcx))?; a.vcvttps2dq(xmm2, xmm1)?; a.vcvtps2dq(xmm3, xmm1)?; a.cvttps2dq(xmm4, xmm1)?;
+                a.vcvttss2si(eax, dword_ptr(rcx))?; a.vmovd(xmm5, eax)?; a.vcvttss2si(eax, dword_ptr(rcx + 4))?; a.vmovd(xmm6, eax)?;
+                a.vcvtss2si(eax, dword_ptr(rcx + 8))?; a.vmovd(xmm7, eax)?; a.vcvttss2si(rax, dword_ptr(rcx + 12))?; a.vmovq(xmm8, rax)
+            }),
+            ("cvt out of range f64", |a| {
+                a.mov(rax, 0x41DF_FFFF_FFF0_0000u64)?; a.mov(qword_ptr(rcx), rax)?;       // 2147483647.75
+                a.mov(rax, 0x7FF8_0000_0000_0000u64)?; a.mov(qword_ptr(rcx + 8), rax)?;    // NaN
+                a.mov(rax, 0x43E0_0000_0000_0000u64)?; a.mov(qword_ptr(rcx + 16), rax)?;   // 2^63
+                a.vmovups(xmm1, xmmword_ptr(rcx))?; a.vcvttpd2dq(xmm2, xmm1)?; a.vcvtpd2dq(xmm3, xmm1)?;
+                a.vcvttsd2si(eax, qword_ptr(rcx))?; a.vmovd(xmm4, eax)?; a.vcvtsd2si(eax, qword_ptr(rcx))?; a.vmovd(xmm5, eax)?;
+                a.vcvttsd2si(eax, qword_ptr(rcx + 8))?; a.vmovd(xmm6, eax)?; a.vcvttsd2si(rax, qword_ptr(rcx + 16))?; a.vmovq(xmm7, rax)?;
+                a.vcvttsd2si(rax, qword_ptr(rcx))?; a.vmovq(xmm8, rax)
+            }),
             ("vcvtsi2ss mem", |a| a.vcvtsi2ss(xmm1, xmm2, dword_ptr(rcx + 48))),
             ("vcvtsi2sd mem neg", |a| a.vcvtsi2sd(xmm3, xmm4, dword_ptr(rcx + 52))),
             ("vpermilps imm / vpshufd", |a| { a.vpermilps(xmm1, xmm2, 0x1B)?; a.vpshufd(xmm3, xmm4, 0xB1) }),

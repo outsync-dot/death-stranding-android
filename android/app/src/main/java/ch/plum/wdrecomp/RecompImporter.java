@@ -20,7 +20,7 @@ import org.json.JSONObject;
 
 /** Installs ds-recompiled.zip, the game code Recompile.bat makes on the player's PC from their own copy. */
 final class RecompImporter {
-    static final int FORMAT = 1;    // docker/recompile/recompile.py
+    static final int FORMAT = 2;    // docker/recompile/recompile.py
     /** ds.exe of Steam build 13300582, the only version the recompiler was made for. */
     static final String EXE_SHA256 = "9d5306d7eb2f5d3135c63accc3e74b8f9b029f9d76112a6aae4a38fdbb4edd2b";
     static final String[] LIBS = { "librecomp.so", "recomp_oo2core_7_win64.so", "recomp_bink2w64.so",

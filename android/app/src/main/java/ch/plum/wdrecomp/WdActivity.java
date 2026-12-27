@@ -243,6 +243,8 @@ public class WdActivity extends SDLActivity {
         }
         if (!"cranelift".equals(prefs.getString(Launcher.PREF_JIT, "fex"))
                 && "fsr4".equals(prefs.getString(Launcher.PREF_UPSCALER, "fsr2"))) nativeSetenv("W64_FSR4", "1");
+        String fsrMode = prefs.getString(Launcher.PREF_FSR_MODE, "");
+        if (!fsrMode.isEmpty()) nativeSetenv("W64_FSR_MODE", fsrMode);
         nativeSetenv("W64_STEAM_ACCOUNT_ID", Launcher.saveSet(this));
         nativeSetenv("W64_STEAM_OWNED", SteamLogin.owned(this) ? "1" : "0");
         android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();

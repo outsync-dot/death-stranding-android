@@ -134,6 +134,9 @@
     <string name="opt_fps_note">30 FPS bleibt kühler und spart Akku</string>
     <string name="opt_upscaler">Upscaler</string>
     <string name="opt_upscaler_note">Macht aus niedriger Auflösung ein schärferes Bild</string>
+    <string name="opt_fsr_mode">FSR-Modus</string>
+    <string name="opt_fsr_mode_note">Qualität ist schärfer, Leistung ist schneller. Ersetzt bei jedem Start die Auswahl im Menü des Spiels</string>
+    <string name="val_ingame">Wie im Spiel</string>
     <string name="opt_upscaler_no">FSR 4 geht nicht mit dem Übersetzer Cranelift</string>
     <string name="opt_clock">Grafiktakt</string>
     <string name="opt_clock_note">Volle Leistung ist schneller, aber wärmer</string>

@@ -267,7 +267,8 @@ static const char *ds_settings_path(const char *path, char *buf, size_t cap)
     const char *sm = getenv("W64_DS_STREAMING_MB");
     /* 512 MB (384 is blurrier): at 1024 the Retroid Pocket 6 (8 GB) got killed by the low-memory killer in the
      * open world, with 3.5 GB of graphics memory and gigabytes swapped; 512 still got killed with FSR2 Quality.
-     * This is the texture streaming pool; the GPU upload ring is patched in jit/src/decoder.rs. */
+     * The game itself never goes below 1536 (0x1419aa910), so the texture pool is really capped in zzz_ds_compat.c
+     * (ds_pool_update_); the GPU upload ring is patched in jit/src/decoder.rs. */
     snprintf(stream, sizeof stream, "%s", sm && *sm ? sm : "512");
     {
         extern void w64_user32_get_screen(int *w, int *h);
@@ -331,6 +332,19 @@ static const char *ds_settings_path(const char *path, char *buf, size_t cap)
         }
         low = 1;
         if (!was_on) w64_log("[fsr4] the game's FSR 2 setting was off: switched on, FSR 4 needs it");
+    }
+    /* W64_FSR_MODE=0|1|2 (launcher: FSR mode): quality, balanced, performance; unset keeps the choice in the game's menu */
+    const char *fm = getenv("W64_FSR_MODE");
+    if (fm && fm[0] >= '0' && fm[0] <= '2' && !fm[1]) {
+        int i = 0;
+        if (!low) keys[0][0] = NULL;   /* otherwise untouched settings: change this one key only */
+        while (keys[i][0] && strcmp(keys[i][0], "amd_fsr2_mode")) i++;
+        if (i < 31) {
+            if (!keys[i][0]) keys[i + 1][0] = NULL;
+            keys[i][0] = "amd_fsr2_mode"; keys[i][1] = fm;
+            low = 1;
+            w64_log("[ds] FSR mode from the launcher: %s", fm);
+        }
     }
     /* W64_DS_CFG="key=value,key=value", or else the file <user>/ds_override.txt with the same text
      * (one or more per line): any settings.cfg key, wins over the values above */

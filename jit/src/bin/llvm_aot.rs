@@ -375,15 +375,69 @@ fn main() {
         }
         if std::env::var("JUMPS").is_ok() {
             let (mut n, mut none, mut loose) = (0, Vec::new(), Vec::new());
+            let mut mem = Vec::new();
             for &va in &all {
                 let Ok(d) = decode(va) else { continue };
                 for (pc, i) in &d.instructions {
-                    if i.flow_control() != iced_x86::FlowControl::IndirectBranch || i.op0_kind() != iced_x86::OpKind::Register { continue; }
+                    if i.flow_control() != iced_x86::FlowControl::IndirectBranch { continue; }
+                    if i.op0_kind() != iced_x86::OpKind::Register {
+                        // through memory: a real tail call has given its stack frame back just before
+                        if i.is_ip_rel_memory_operand() { continue; }
+                        mem.push((va, *pc, re2jit::decoder::spilled_jump(i), d.switches.get(pc).map_or(0, |x| x.1.len())));
+                        continue;
+                    }
                     n += 1;
                     match d.switches.get(pc) { None => none.push((va, *pc)), Some((false, _)) => loose.push((va, *pc)), _ => {} }
                 }
             }
             eprintln!("[llvm-aot] register jumps {n}, without a table {}, loose {}", none.len(), loose.len());
+            eprintln!("[llvm-aot] memory jumps {}, through the stack {}", mem.len(), mem.iter().filter(|m| m.2).count());
+            for (a, b, st, t) in &mem {
+                let d = decode(*a).unwrap();
+                let p: Vec<String> = d.instructions.range(..=b).rev().take(7).map(|(_, i)| i.to_string()).collect();
+                eprintln!("JMEM {a:x} {b:x} stack={st} targets={t} | {}", p.into_iter().rev().collect::<Vec<_>>().join(" ; "));
+            }
+            // A jump out of a function with stack still in use is a switch table nobody recognised, not a tail call:
+            // follow the stack level through every function.
+            let (mut open, mut unknown, mut seen) = (0, 0, 0);
+            for &va in &all {
+                use iced_x86::{FlowControl as F, Mnemonic as M, OpKind, Register as R};
+                let Ok(d) = decode(va) else { continue };
+                if !d.instructions.values().any(|i| i.flow_control() == F::IndirectBranch) { continue; }
+                let mut at: BTreeMap<u64, Option<i64>> = BTreeMap::from([(va, Some(0))]);
+                let mut todo = vec![va];
+                while let Some(pc) = todo.pop() {
+                    let Some(i) = d.instructions.get(&pc) else { continue };
+                    let mut lvl = at[&pc];
+                    let near = matches!(i.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16);
+                    if i.is_stack_instruction() && !matches!(i.flow_control(), F::Call | F::IndirectCall) {
+                        lvl = lvl.map(|l| l + i.stack_pointer_increment() as i64);
+                    } else if i.op_count() > 0 && i.op0_kind() == OpKind::Register && i.op0_register() == R::RSP && !matches!(i.mnemonic(), M::Cmp | M::Test) {
+                        let imm = i.op_count() == 2 && i.op1_kind() != OpKind::Register && i.op1_kind() != OpKind::Memory;
+                        lvl = match i.mnemonic() {
+                            M::Sub if imm => lvl.map(|l| l - i.immediate(1) as i64),
+                            M::Add if imm => lvl.map(|l| l + i.immediate(1) as i64),
+                            M::Lea if i.memory_base() == R::RSP && i.memory_index() == R::None => lvl.map(|l| l + i.memory_displacement64() as i64),
+                            _ => None,
+                        };
+                    }
+                    let mut next = Vec::new();
+                    match i.flow_control() {
+                        F::UnconditionalBranch if near => next.push(i.near_branch_target()),
+                        F::ConditionalBranch => next.extend([i.near_branch_target(), i.next_ip()]),
+                        F::IndirectBranch => {
+                            seen += 1;
+                            if let Some((_, ts)) = d.switches.get(&pc) { next.extend(ts.iter().copied()); }
+                            else if lvl.is_none() { unknown += 1; eprintln!("JUNKNOWN {va:x} {pc:x} {i}"); }
+                            else if lvl != Some(0) { open += 1; eprintln!("JOPEN {va:x} {pc:x} level {} {i}", lvl.unwrap()); }
+                        }
+                        F::Return | F::Exception | F::Interrupt => {}
+                        _ => next.push(i.next_ip()),
+                    }
+                    for n in next { if !at.contains_key(&n) { at.insert(n, lvl); todo.push(n); } }
+                }
+            }
+            eprintln!("[llvm-aot] indirect jumps followed {seen}: leaving with stack in use {open}, level unknown {unknown}");
             for (k, l) in [("JNONE", &none), ("JLOOSE", &loose)] {
                 for (a, b) in l {
                     let d = decode(*a).unwrap();

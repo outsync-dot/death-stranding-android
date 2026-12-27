@@ -544,22 +544,75 @@ static void ds_heap_block_size_(CPU *c)
 }
 /* Slot 1 of the same vtable (0x1419aaf70) sets up a new pool heap: (this, kind, index, SIZE, align).
  * Its caller (0x14199f8a0) sized it as min(block, pool budget - bytes in use) with the block size an
- * inlined constant, and still holds the pool in r13 (callee-saved, untouched before this call).
- * Here: cap SIZE at W64_DS_TEX_BLOCK_MB, log the pool budget [r13+0x10], and with W64_DS_TEX_POOL_MB
- * lower that budget so the game stops adding texture heaps sooner. */
-static int g_tex_pool_mb = 0;
+ * inlined constant. Here: cap SIZE at W64_DS_TEX_BLOCK_MB and hold the pool budget at g_tex_pool_mb, so the
+ * game stops adding texture heaps sooner.
+ * The pool is part of the renderer object, not taken from r13: recompiled code keeps no guest registers, and
+ * with r13 the cap silently did nothing there. settings.cfg cannot lower the budget either: the setter
+ * (0x1419aa910) raises streaming_memory_mb to at least 1536, and 0x14199e870 has the same 1.5 GB floor. */
+#define DS_RENDERER 0x144f6d430ull
+static _Atomic int g_tex_pool_mb = 0;    /* 0 = the game's own; live tex=N */
+static uint64_t ds_tex_pool(void)
+{
+    uint64_t r = rd64(DS_RENDERER);
+    return r >= 0x10000 && !(r & 7) ? r + 0x2cd28 : 0;
+}
+/* What the pool should be held at: the cap, but always with 256 MB for streaming on top of what the game keeps
+ * loaded anyway (the sum 0x1419aacf0 uses). 0 = leave the game's budget alone. */
+static uint64_t ds_tex_want(uint64_t r)
+{
+    uint64_t fixed = ((rd64(r + 0x5b8638) + 0x1ffffff) & ~0x1ffffffull) + ((rd64(r + 0x5b8628) + 0xfffffff) & ~0xfffffffull) + 0x4000000;
+    int mb = atomic_load(&g_tex_pool_mb);
+    if (mb <= 0) return 0;
+    uint64_t want = (uint64_t)mb << 20;
+    return want < fixed + 0x10000000 ? fixed + 0x10000000 : want;
+}
+/* The renderer's update (0x14199d830) sets the budget again and again, and the setter (0x1419aacf0) splits it at once
+ * into limits per kind (0x1419ac890: buffers, textures, all): those are what streaming obeys. The next thing it does is
+ * call the pool's virtual method 3, so that is where the cap goes in: lower the budget and split it again, with the
+ * pool's lock held as in the setter. */
+static uint64_t g_pool_update;
+static void ds_pool_update_(CPU *c)
+{
+    uint64_t self = A(0), arg = AU(1), pool = ds_tex_pool();
+    if (self == pool) {
+        uint64_t r = rd64(DS_RENDERER), now = rd64(pool + 0x10), want = ds_tex_want(r);
+        if (want && now > want && now < (64ull << 30)) {
+            w64_call(c, 0x141a03f20ull, 1, pool + 0x28);
+            wr64(pool + 0x10, want);
+            w64_call(c, 0x1419ac890ull, 3, pool, rd64(r + 0x5b87e8), rd64(r + 0x5b8648));
+            w64_call(c, 0x141943a30ull, 1, pool + 0x28);
+            static int nlog;
+            if (nlog < 6) { nlog++; w64_log("[heap] texture budget %llu -> %llu MB, split again", (unsigned long long)(now >> 20), (unsigned long long)(want >> 20)); }
+        }
+    }
+    uint64_t ret = w64_call(c, g_pool_update, 2, self, arg);
+    RET(ret);
+}
+static void ds_hook_pool(uint64_t pool)
+{
+    static atomic_flag once = ATOMIC_FLAG_INIT;
+    uint64_t vt = rd64(pool);
+    if (vt < 0x143b3a000ull || vt >= 0x144560000ull || atomic_flag_test_and_set(&once)) return;     /* .rdata */
+    uint64_t *slot = (uint64_t *)(uintptr_t)(vt + 0x18);
+    if (*slot < 0x140001000ull || *slot >= 0x143b3a000ull) { w64_log("[heap] pool methods differ: texture budget not capped"); return; }
+    g_pool_update = *slot;
+    uintptr_t pg = (uintptr_t)slot & ~(uintptr_t)4095;
+    if (mprotect((void *)pg, 4096, PROT_READ | PROT_WRITE)) { w64_log("[heap] texture budget not capped: %s", strerror(errno)); return; }
+    *slot = w64_hostfn("ds_pool_update", ds_pool_update_);
+    mprotect((void *)pg, 4096, PROT_READ);
+    w64_log("[heap] texture budget cap ready (method %#llx)", (unsigned long long)g_pool_update);
+}
 static void ds_heap_init_(CPU *c)
 {
-    uint64_t size = A(3), pool = c->r13, budget = 0;
-    if (pool >= 0x10000 && !(pool & 7)) budget = rd64(pool + 0x10);
-    uint64_t nsize = size;
+    uint64_t size = A(3), nsize = size, pool = ds_tex_pool(), budget = 0;
+    if (pool) {
+        if (atomic_load(&g_tex_pool_mb) > 0) ds_hook_pool(pool);
+        budget = rd64(pool + 0x10);
+    }
     if (g_tex_block_mb > 0 && nsize > ((uint64_t)g_tex_block_mb << 20)) nsize = (uint64_t)g_tex_block_mb << 20;
-    if (g_tex_pool_mb > 0 && budget > ((uint64_t)g_tex_pool_mb << 20) && budget < (64ull << 30))
-        wr64(pool + 0x10, (uint64_t)g_tex_pool_mb << 20);
     static int nlog;
-    if (nlog < 60) { nlog++; w64_log("[heap] pool %#llx budget %llu MB -> %llu MB, heap #%u size %llu -> %llu MB (kind %u)",
-        (unsigned long long)pool, (unsigned long long)(budget >> 20), (unsigned long long)(budget ? rd64(pool + 0x10) >> 20 : 0),
-        AU(2), (unsigned long long)(size >> 20), (unsigned long long)(nsize >> 20), (unsigned)(uint8_t)A(1)); }
+    if (nlog < 60) { nlog++; w64_log("[heap] budget %llu MB, heap #%u size %llu -> %llu MB (kind %u)",
+        (unsigned long long)(budget >> 20), AU(2), (unsigned long long)(size >> 20), (unsigned long long)(nsize >> 20), (unsigned)(uint8_t)A(1)); }
     uint64_t r = w64_call(c, 0x1419aaf70ull, 5, A(0), A(1), A(2), nsize, A(4));
     RET(r);
 }
@@ -807,15 +860,119 @@ Java_ch_plum_wdrecomp_WdActivity_nativeGameVisible(JNIEnv *env, jclass cls, jboo
     (void)env; (void)cls;
     atomic_store(&g_turbo_fg, on ? 1 : 0);
 }
+/* Every 10 s: what a slow or killed game looked like from outside (free memory, swap, the game's own size, heat). */
+static long ds_proc_kb(const char *file, const char *key)
+{
+    char line[160]; long v = -1; size_t n = strlen(key);
+    FILE *f = fopen(file, "r");
+    if (!f) return -1;
+    while (v < 0 && fgets(line, sizeof line, f)) if (!strncmp(line, key, n)) v = atol(line + n);
+    fclose(f);
+    return v;
+}
+static void ds_log_memory(void)
+{
+    static const char *mi = "/proc/meminfo", *st = "/proc/self/status";
+    uint64_t pool = ds_tex_pool(), r = pool ? rd64(DS_RENDERER) : 0;
+    long temp = kgsl_read("temp"), mhz = kgsl_read("gpuclk") / 1000000;
+    w64_log("[mem] free %ld MB, available %ld MB, swap free %ld MB; game %ld MB + %ld MB swapped; textures: budget %llu MB, fixed %llu + %llu, streaming asks %llu + %llu; GPU %ld C, %ld MHz",
+            ds_proc_kb(mi, "MemFree:") / 1024, ds_proc_kb(mi, "MemAvailable:") / 1024, ds_proc_kb(mi, "SwapFree:") / 1024,
+            ds_proc_kb(st, "VmRSS:") / 1024, ds_proc_kb(st, "VmSwap:") / 1024, (unsigned long long)(pool ? rd64(pool + 0x10) >> 20 : 0),
+            (unsigned long long)(r ? rd64(r + 0x5b8628) >> 20 : 0), (unsigned long long)(r ? rd64(r + 0x5b8638) >> 20 : 0),
+            (unsigned long long)(r ? rd64(r + 0x5b8648) >> 20 : 0), (unsigned long long)(r ? rd64(r + 0x5b87e8) >> 20 : 0),
+            temp > 0 ? temp / 1000 : temp, mhz);
+}
+/* Freeze report: no new frame for 20 s while the game is on screen -> where every thread stands, once per freeze.
+ * Each thread copies its registers and the top of its stack in a signal handler; everything else happens here. Code
+ * addresses found on the stack are printed as library+offset (a scan, not a real unwind: some are left-overs). */
+#include <dirent.h>
+#include <dlfcn.h>
+#include <sys/uio.h>
+#include <ucontext.h>
+unsigned long hp_present_count(void) __attribute__((weak));
+static struct { uint64_t pc, lr, sp, st[3072]; long n; } g_frz;
+static _Atomic int g_frz_tid, g_frz_done;
+static void ds_freeze_sig(int sig, siginfo_t *si, void *uc)
+{
+    (void)sig; (void)si;
+    int e = errno, me = (int)syscall(SYS_gettid);
+    if (atomic_load(&g_frz_tid) != me) { errno = e; return; }
+    mcontext_t *m = &((ucontext_t *)uc)->uc_mcontext;
+    g_frz.pc = m->pc; g_frz.lr = m->regs[30]; g_frz.sp = m->sp; g_frz.n = 0;
+    for (int i = 0; i < 6; i++) {        /* page by page: stops at the end of the stack instead of crashing */
+        struct iovec to = { (char *)g_frz.st + i * 4096, 4096 }, from = { (char *)(uintptr_t)m->sp + i * 4096, 4096 };
+        long k = syscall(SYS_process_vm_readv, getpid(), &to, 1ul, &from, 1ul, 0ul);
+        if (k <= 0) break;
+        g_frz.n += k;
+        if (k < 4096) break;
+    }
+    atomic_store(&g_frz_done, me);
+    errno = e;
+}
+static int ds_code_name(uint64_t a, char *out, size_t cap)
+{
+    Dl_info d;
+    if (a < 0x10000 || !dladdr((void *)(uintptr_t)a, &d) || !d.dli_fname) return 0;
+    const char *f = strrchr(d.dli_fname, '/');
+    f = f ? f + 1 : d.dli_fname;
+    if (d.dli_sname) snprintf(out, cap, " %s+%#llx(%s)", f, (unsigned long long)(a - (uintptr_t)d.dli_fbase), d.dli_sname);
+    else snprintf(out, cap, " %s+%#llx", f, (unsigned long long)(a - (uintptr_t)d.dli_fbase));
+    return 1;
+}
+static void ds_freeze_report(void)
+{
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = ds_freeze_sig;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    if (sigaction(SIGURG, &sa, &old)) return;
+    w64_log("[freeze] no new frame for 20 s (frame %lu); every thread:", hp_present_count());
+    DIR *d = opendir("/proc/self/task");
+    int me = (int)syscall(SYS_gettid);
+    for (struct dirent *e; d && (e = readdir(d)); ) {
+        int tid = atoi(e->d_name);
+        if (tid <= 0 || tid == me) continue;
+        char p[64], comm[32] = "", line[900], name[200];
+        snprintf(p, sizeof p, "/proc/self/task/%d/comm", tid);
+        FILE *f = fopen(p, "r");
+        if (f) { if (fgets(comm, sizeof comm, f)) comm[strcspn(comm, "\n")] = 0; fclose(f); }
+        atomic_store(&g_frz_done, 0);
+        atomic_store(&g_frz_tid, tid);
+        if (syscall(SYS_tgkill, getpid(), tid, SIGURG)) continue;
+        for (int i = 0; i < 100 && atomic_load(&g_frz_done) != tid; i++) usleep(1000);
+        if (atomic_exchange(&g_frz_tid, 0) && atomic_load(&g_frz_done) != tid) { usleep(5000); w64_log("[freeze] %d %s: no answer", tid, comm); continue; }
+        size_t o = (size_t)snprintf(line, sizeof line, "[freeze] %d %s:", tid, comm);
+        int shown = 0;
+        for (long i = -2; i < g_frz.n / 8 && shown < 14 && o < sizeof line - 210; i++) {
+            uint64_t a = i == -2 ? g_frz.pc : i == -1 ? g_frz.lr : g_frz.st[i];
+            if ((a & 3) || !ds_code_name(a, name, sizeof name)) continue;
+            if (i >= 0 && strstr(line, name)) continue;
+            o += (size_t)snprintf(line + o, sizeof line - o, "%s", name);
+            shown++;
+        }
+        w64_log("%s", line);
+    }
+    if (d) closedir(d);
+    sigaction(SIGURG, &old, NULL);
+    w64_log("[freeze] end");
+}
 static void *ds_live_thread(void *arg)
 {
     (void)arg;
+    unsigned tick = 0, still = 0;
+    unsigned long seen = 0;
     char last[PROP_VALUE_MAX] = "", v[PROP_VALUE_MAX];
     int drain = 0;
     for (;;) {
         sleep(2);
         if (drain && !--drain) w64_sem_chain_drain();
         ds_log_jobs();
+        if (hp_present_count) {
+            unsigned long now = hp_present_count();
+            if (now != seen || now < 100 || !atomic_load(&g_turbo_fg)) { if (still >= 10 && now != seen) w64_log("[freeze] frames again after %u s", still * 2); seen = now; still = 0; }
+            else if (++still == 10) { ds_log_memory(); ds_freeze_report(); }
+        }
+        if (!(++tick % 5) && atomic_load(&g_turbo_fg)) ds_log_memory();
         v[0] = 0;
         __system_property_get("debug.wdrecomp.live", v);
         if (!strcmp(v, last)) continue;
@@ -831,6 +988,8 @@ static void *ds_live_thread(void *arg)
         if ((p = strstr(v, "main="))) { int n = atoi(p + 5); if (n >= -20 && n <= 0 && w64_main_nice(n)) w64_log("[live] main thread priority refused"); }
         if ((p = strstr(v, "cut="))) { int n = atoi(p + 4); if (n >= 0 && n <= 64) hp_frame_cut = n; }
         if ((p = strstr(v, "fsr4="))) atomic_store(&g_fsr4_on, atoi(p + 5) != 0);
+        if (strstr(v, "freeze=1")) ds_freeze_report();      /* try the freeze report on a running game */
+        if ((p = strstr(v, "tex="))) { int n = atoi(p + 4); if (n >= 0 && n <= 8192) atomic_store(&g_tex_pool_mb, n); }
         if ((p = strstr(v, "tr=")) && atoi(p + 3)) tr_run();
         if ((p = strstr(v, "tl="))) hp_present_timeline(atoi(p + 3));
         if ((p = strstr(v, "stat="))) g_sem_stats = atoi(p + 5) != 0;
@@ -871,9 +1030,13 @@ void w64_game_post_load(void)
     uintptr_t pg = (uintptr_t)slot & ~(uintptr_t)4095;
     mprotect((void *)pg, 4096, PROT_READ | PROT_WRITE);
     *slot = w64_hostfn("ds_heap_block_size", ds_heap_block_size_);
-    { const char *p = getenv("W64_DS_TEX_POOL_MB"); g_tex_pool_mb = p && *p ? atoi(p) : 512; }
+    {   /* 8 GB devices only: with the game's 1536 MB Android closed it for low memory. More RAM keeps the game's budget. */
+        const char *p = getenv("W64_DS_TEX_POOL_MB");
+
+        atomic_store(&g_tex_pool_mb, p && *p ? atoi(p) : 0);   /* off: 1024 made rocks flat and cured nothing (2026-12-24) */
+    }
     if (slot[-4] == 0x1419aaf70ull) slot[-4] = w64_hostfn("ds_heap_init", ds_heap_init_);
     mprotect((void *)pg, 4096, PROT_READ);
-    w64_log("[heap] texture heap blocks capped at %d MB, pool budget cap %d MB", g_tex_block_mb, g_tex_pool_mb);
+    w64_log("[heap] texture heap blocks capped at %d MB, pool budget cap %d MB", g_tex_block_mb, atomic_load(&g_tex_pool_mb));
 }
 #endif

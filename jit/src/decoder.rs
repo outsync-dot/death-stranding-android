@@ -383,6 +383,11 @@ pub fn inline_leaf(pe: &MappedPe, target: u64) -> Option<Vec<Instruction>> {
     None
 }
 
+/// `jmp [rsp+x]`: the target was put on the stack earlier in the same function.
+pub fn spilled_jump(ins: &Instruction) -> bool {
+    ins.flow_control() == FlowControl::IndirectBranch && ins.op0_kind() == OpKind::Memory && ins.memory_base() == iced_x86::Register::RSP
+}
+
 /// Decode a bounded CFG starting at `entry` using `iced-x86`.
 pub fn decode_function(pe: &MappedPe, entry: u64, stop_pc: u64) -> Result<DecodedFunction, String> {
     decode_function_as(pe, entry, stop_pc, None)
@@ -551,7 +556,8 @@ pub fn decode_function_as(pe: &MappedPe, entry: u64, stop_pc: u64, whole: Option
                     }
                 }
                 FlowControl::IndirectBranch => {
-                    if ins.op0_kind() == OpKind::Register { jumps.insert(pc); }
+                    // (a table's target may also wait in a stack slot: `mov [rsp+58h], rax; ...; jmp [rsp+58h]`)
+                    if ins.op0_kind() == OpKind::Register || spilled_jump(&ins) { jumps.insert(pc); }
                     break;
                 }
                 FlowControl::Return | FlowControl::Exception => {
@@ -578,7 +584,7 @@ pub fn decode_function_as(pe: &MappedPe, entry: u64, stop_pc: u64, whole: Option
                 let r = instructions[&j].op0_register();
                 let mut it = instructions.range(..j).rev().map(|(_, i)| i);
                 // (a few other instructions may stand between them)
-                let exact = it.by_ref().take(6).any(|a| a.mnemonic() == iced_x86::Mnemonic::Add && a.op0_register() == r)
+                let exact = instructions[&j].op0_kind() == OpKind::Register && it.by_ref().take(6).any(|a| a.mnemonic() == iced_x86::Mnemonic::Add && a.op0_register() == r)
                     && it.take(4).any(|l| matches!(l.mnemonic(), iced_x86::Mnemonic::Movsxd | iced_x86::Mnemonic::Mov) && l.memory_index_scale() == 4);
                 switches.insert(j, (exact, all.iter().copied().collect()));
             }

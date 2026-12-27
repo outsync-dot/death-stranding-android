@@ -38,6 +38,9 @@ public class PadView extends View {
     };
     private final RectF toggle = new RectF();
     private boolean shown;
+    private final boolean auto;
+    /** The small "Pad" button. Not drawn with touch controls off, nor in auto while a real gamepad is there. */
+    private boolean toggleShown;
     private float lookX, lookY;
     static final float LOOK_GAIN = 1.0f;
     private final SparseArray<Integer> owner = new SparseArray<>();
@@ -68,6 +71,10 @@ public class PadView extends View {
             release();
             invalidate();
         }
+        if (toggleShown) {
+            toggleShown = false;
+            invalidate();
+        }
     }
 
     public PadView(Context c, String touchMode) {
@@ -75,6 +82,8 @@ public class PadView extends View {
         if ("on".equals(touchMode)) shown = true;
         else if ("off".equals(touchMode)) shown = false;
         else shown = !hasHardwareGamepad();
+        auto = !"on".equals(touchMode) && !"off".equals(touchMode);
+        toggleShown = "on".equals(touchMode) || (auto && shown);
         stroke.setStyle(Paint.Style.STROKE);
         stroke.setStrokeWidth(3f);
         stroke.setColor(Color.argb(170, 255, 255, 255));
@@ -115,10 +124,12 @@ public class PadView extends View {
     }
 
     @Override protected void onDraw(Canvas cv) {
-        fill.setColor(Color.argb(95, 0, 0, 0));
-        cv.drawRoundRect(toggle, 12, 12, fill);
-        cv.drawRoundRect(toggle, 12, 12, stroke);
-        cv.drawText(shown ? "Pad ✕" : "Pad", toggle.centerX(), toggle.centerY() + text.getTextSize() / 3, text);
+        if (toggleShown) {
+            fill.setColor(Color.argb(95, 0, 0, 0));
+            cv.drawRoundRect(toggle, 12, 12, fill);
+            cv.drawRoundRect(toggle, 12, 12, stroke);
+            cv.drawText(shown ? "Pad ✕" : "Pad", toggle.centerX(), toggle.centerY() + text.getTextSize() / 3, text);
+        }
         if (!shown) return;
         fill.setColor(Color.argb(58, 255, 255, 255));
         cv.drawCircle(stickCx, stickCy, stickR, fill);
@@ -141,7 +152,7 @@ public class PadView extends View {
     }
 
     private int hit(float x, float y) {
-        if (toggle.contains(x, y)) return -3;
+        if (toggleShown && toggle.contains(x, y)) return -3;
         if (!shown) return -2;
         float dx = x - stickCx, dy = y - stickCy;
         if (dx * dx + dy * dy < stickR * stickR * 2.1f) return -1;
@@ -157,6 +168,8 @@ public class PadView extends View {
 
     @Override public boolean onTouchEvent(MotionEvent e) {
         int a = e.getActionMasked(), idx = e.getActionIndex(), id = e.getPointerId(idx);
+        /* the gamepad was unplugged: a touch brings the button back */
+        if (a == MotionEvent.ACTION_DOWN && auto && !toggleShown && !hasHardwareGamepad()) { toggleShown = true; invalidate(); }
         switch (a) {
         case MotionEvent.ACTION_DOWN: case MotionEvent.ACTION_POINTER_DOWN: {
             int h = hit(e.getX(idx), e.getY(idx));

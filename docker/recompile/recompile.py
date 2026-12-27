@@ -3,7 +3,7 @@
 The result is made from the game's code: it is for the owner's own devices, never to be shared."""
 import argparse, glob, hashlib, json, os, re, shutil, subprocess, sys, time, zipfile
 
-FORMAT = 1              # raise together with RecompImporter.FORMAT when the app and the libraries must change together
+FORMAT = 2              # raise together with RecompImporter.FORMAT when the app and the libraries must change together
 EXE_SHA256 = "9d5306d7eb2f5d3135c63accc3e74b8f9b029f9d76112a6aae4a38fdbb4edd2b"     # Steam build 13300582
 CPU = {"new": "-mcpu=cortex-x3+nosve+nosve2",                       # Snapdragon 8 Gen 1 and later
        "older": "-march=armv8.2-a+rcpc+lse+fp16+dotprod"}           # Snapdragon 845 to 888

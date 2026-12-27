@@ -18,8 +18,8 @@ android {
         manifestPlaceholders["extractLibs"] = "true"
         minSdk = 29
         targetSdk = 35
-        versionCode = 40
-        versionName = "0.1.33"
+        versionCode = 45
+        versionName = "0.1.38"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("WD_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())

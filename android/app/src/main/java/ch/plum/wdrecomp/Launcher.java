@@ -66,6 +66,7 @@ public class Launcher extends Activity {
     static final String PREF_JIT = "translator2";   // fex (default since 0.1.11) | recomp (needs recomp/librecomp.so) | cranelift
 
     static final String PREF_GPU_FULL = "gpu_full"; // hold the graphics chip at its top clock while the game is on screen
+    static final String PREF_FSR_MODE = "fsr_mode"; // "" (what the game's own menu says) | 0 quality | 1 balanced | 2 performance; for FSR 2 and FSR 4
     static final String PREF_UPSCALER = "upscaler"; // fsr2 | fsr4 (FSR 4 Lite in place of the game's FSR 2; not with Cranelift)
     static final String PREF_SAVES = "save_set";    // account folder the game keeps its saves in; "1" = made on this device
 
@@ -277,6 +278,8 @@ public class Launcher extends Activity {
             if (new File(getApplicationInfo().nativeLibraryDir, "libmlr_fsr4lite.so").isFile())    // not in the public APK
                 l.add(choice(R.string.opt_upscaler, getString(four ? R.string.opt_upscaler_note : R.string.opt_upscaler_no), four ? p.getString(PREF_UPSCALER, "fsr2") : "fsr2",
                     four ? new String[] { "fsr2", "fsr4" } : new String[] { "fsr2" }, new String[] { "FSR 2", "FSR 4 Lite" }, to(PREF_UPSCALER)));
+            l.add(choice(R.string.opt_fsr_mode, getString(R.string.opt_fsr_mode_note), p.getString(PREF_FSR_MODE, ""), new String[] { "", "0", "1", "2" },
+                    strings(R.string.val_ingame, R.string.val_quality, R.string.preset_balanced, R.string.val_performance), to(PREF_FSR_MODE)));
             l.add(choice(R.string.opt_clock, getString(R.string.opt_clock_note), p.getBoolean(PREF_GPU_FULL, true) ? "full" : "auto", new String[] { "auto", "full" },
                     strings(R.string.val_auto, R.string.val_full), v -> prefs().edit().putBoolean(PREF_GPU_FULL, "full".equals(v)).apply()));
         } else if (which == 1) {

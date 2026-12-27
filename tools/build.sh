@@ -118,6 +118,8 @@ LIFTED=$("$NM" -D android/app/src/main/jniLibs/arm64-v8a/libmain.so 2>/dev/null 
 echo "Clean-room ELF check PASS (0 lifted symbols)"
 
 echo "== 6/7 licences"
+# an up-to-date JIT build downloads no crates, but their licence texts are needed every time
+(cd jit && cargo fetch --locked --target aarch64-linux-android)
 python3 tools/licenses.py android/app/src/main/assets/licenses.txt
 
 echo "== 7/7 build, 16-KiB zipalign & v2+v3 sign APK (no v4 .idsig)"
