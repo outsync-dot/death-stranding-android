@@ -98,6 +98,24 @@ public class WdActivity extends SDLActivity {
         }
     };
 
+    /* FPS meter: frames the game itself finished in the last second (without generated ones) */
+    private TextView meter;
+    private long meterAt, meterFrames;
+    private final Runnable meterPoll = new Runnable() {
+        @Override public void run() {
+            if (meter == null) return;
+            long[] st = null;
+            try { st = nativeBootStats(); } catch (Throwable ignored) { }
+            long now = android.os.SystemClock.uptimeMillis();
+            if (st != null && st.length >= 3) {
+                if (meterAt != 0 && now > meterAt)
+                    meter.setText(String.format(java.util.Locale.US, "%.0f FPS", (st[2] - meterFrames) * 1000.0 / (now - meterAt)));
+                meterAt = now; meterFrames = st[2];
+            }
+            bootHandler.postDelayed(this, 1000);
+        }
+    };
+
     @Override protected String[] getLibraries() {
         return new String[] { "SDL3", "main" };
     }
@@ -165,6 +183,8 @@ public class WdActivity extends SDLActivity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         if (mSurface == null) return;
+        try { startForegroundService(new android.content.Intent(this, KeepOpen.class)); }
+        catch (RuntimeException e) { android.util.Log.w("WDRecomp", "keep open: " + e); }
         android.content.Intent in = getIntent();
         SharedPreferences prefs = getSharedPreferences(Launcher.PREFS, MODE_PRIVATE);
         touchMode = (in != null && in.hasExtra("touch_mode")) ? in.getStringExtra("touch_mode") : prefs.getString(Launcher.PREF_TOUCH, "auto");
@@ -218,6 +238,23 @@ public class WdActivity extends SDLActivity {
             olp.addRule(RelativeLayout.CENTER_IN_PARENT);
             mLayout.addView(bootOverlay, olp);
             bootHandler.postDelayed(bootPoll, 500);
+
+            if (prefs.getBoolean(Launcher.PREF_METER, Game.E33)) {
+                float d = getResources().getDisplayMetrics().density;
+                meter = new TextView(this);
+                meter.setText("-- FPS");
+                meter.setTextColor(Color.WHITE);
+                meter.setTextSize(14f);
+                meter.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
+                meter.setShadowLayer(4f, 0f, 1f, Color.BLACK);
+                meter.setClickable(false);
+                meter.setFocusable(false);
+                RelativeLayout.LayoutParams mlp = new RelativeLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                mlp.leftMargin = Math.round(14 * d);
+                mlp.topMargin = Math.round(8 * d);
+                mLayout.addView(meter, mlp);
+                bootHandler.postDelayed(meterPoll, 1000);
+            }
         }
 
         /* Accessible saves in Android/media/<pkg>/saves */
@@ -237,16 +274,16 @@ public class WdActivity extends SDLActivity {
         nativeSetenv("HP_FG_PERF", prefs.getBoolean(Launcher.PREF_FG_PERF, false) ? "1" : "0");
         nativeSetenv("HP_FG_FLOW", String.format(java.util.Locale.US, "%.2f", prefs.getInt(Launcher.PREF_FG_FLOW, 100) / 100.0));
         nativeSetenv("W64_GPU_TURBO", prefs.getBoolean(Launcher.PREF_GPU_FULL, true) ? "1" : "0");
-        if ("recomp".equals(prefs.getString(Launcher.PREF_JIT, "fex"))) nativeSetenv("W64_RECOMP", getFilesDir().getAbsolutePath());
-        if ("fex".equals(prefs.getString(Launcher.PREF_JIT, "fex"))) {
+        if ("recomp".equals(Game.jit(prefs))) nativeSetenv("W64_RECOMP", getFilesDir().getAbsolutePath());
+        if ("fex".equals(Game.jit(prefs))) {
             nativeSetenv("W64_FEX", "1");
         }
-        if (!"cranelift".equals(prefs.getString(Launcher.PREF_JIT, "fex"))
+        if (!"cranelift".equals(Game.jit(prefs))
                 && "fsr4".equals(prefs.getString(Launcher.PREF_UPSCALER, "fsr2"))) nativeSetenv("W64_FSR4", "1");
         String fsrMode = prefs.getString(Launcher.PREF_FSR_MODE, "");
         if (!fsrMode.isEmpty()) nativeSetenv("W64_FSR_MODE", fsrMode);
-        nativeSetenv("W64_STEAM_ACCOUNT_ID", Launcher.saveSet(this));
-        nativeSetenv("W64_STEAM_OWNED", SteamLogin.owned(this) ? "1" : "0");
+        if (Game.STEAM) nativeSetenv("W64_STEAM_ACCOUNT_ID", Launcher.saveSet(this));
+        nativeSetenv("W64_STEAM_OWNED", Game.STEAM && SteamLogin.owned(this) ? "1" : "0");
         android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
         /* Most 120 Hz OLED panels reject 30 Hz and fall back to 120 Hz; request 60 Hz (exact 2x divider) for 30 FPS. */
         lp.preferredRefreshRate = (fpsCap <= 30) ? 60f : (float) fpsCap;

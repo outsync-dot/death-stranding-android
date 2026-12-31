@@ -23,7 +23,9 @@ final class RecompImporter {
     static final int FORMAT = 2;    // docker/recompile/recompile.py
     /** ds.exe of Steam build 13300582, the only version the recompiler was made for. */
     static final String EXE_SHA256 = "9d5306d7eb2f5d3135c63accc3e74b8f9b029f9d76112a6aae4a38fdbb4edd2b";
-    static final String[] LIBS = { "librecomp.so", "recomp_oo2core_7_win64.so", "recomp_bink2w64.so",
+    static final String[] LIBS = Game.E33 ? new String[] { "librecomp.so", "recomp_libogg_64.so", "recomp_libvorbis_64.so",
+            "recomp_OpenColorIO_2_3.so", "recomp_amd_fidelityfx_upscaler_dx12.so", "recomp_amd_fidelityfx_framegeneration_dx12.so" }
+            : new String[] { "librecomp.so", "recomp_oo2core_7_win64.so", "recomp_bink2w64.so",
             "recomp_dxcompiler.so", "recomp_dxil.so" };
     /** What the two kinds of code need from the processor, as /proc/cpuinfo names it. */
     private static final String[] NEW = { "i8mm", "bf16" }, OLDER = { "lrcpc", "atomics", "asimdhp", "asimddp" };
@@ -52,7 +54,7 @@ final class RecompImporter {
             if (info.getInt("format") != FORMAT) throw new IOException("made for another version of this app; run Recompile.bat from the same version");
             checkProcessor(info.getString("device"));
             progress.update(1);
-            File exe = GameImporter.findChildCI(gameDir, GameImporter.MAIN_EXE);
+            File exe = GameImporter.exe(gameDir);
             if (exe != null && exe.isFile() && !sha256(exe).equals(info.getString("exe_sha256")))
                 throw new IOException("made from a different version of the game than the one on this device");
             JSONObject files = info.getJSONObject("files");

@@ -255,7 +255,9 @@ void resizeWindow(HWND window, DxvkWindowState*, uint32_t w, uint32_t h) {
     (void)window; (void)w; (void)h;
 #endif
 }
-bool isWindow(HWND window) { std::lock_guard<std::mutex> l(g_mu); return have_target() && window != nullptr; }
+/* The game's window outlives the Android surface: while the app is in the background Unreal calls ResizeBuffers and
+ * ends itself (LowLevelFatalError) when that says the window is gone. */
+bool isWindow(HWND window) { return window != nullptr; }
 HMONITOR getWindowMonitor(HWND window) { return isWindow(window) ? monitor() : nullptr; }
 bool setWindowMode(HMONITOR h, HWND window, const WsiMode*, bool) { return h == monitor() && isWindow(window); }
 bool enterFullscreenMode(HMONITOR h, HWND window, DxvkWindowState*, bool) { return h == monitor() && isWindow(window); }

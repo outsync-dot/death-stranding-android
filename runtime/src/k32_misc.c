@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "game_profile.h"
 #include <ctype.h>
 #include <pthread.h>
 #include <strings.h>
@@ -34,6 +35,10 @@ static const char *g_hostmods[] = {
     "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "tbbmalloc.dll",
     "msvcr100.dll", "msvcp100.dll", "msvcr110.dll", "msvcp110.dll", "msvcr120.dll", "msvcp120.dll",
     "msvcrt.dll", "ucrtbase.dll", "libxess.dll",
+#if defined(W64_GAME_E33)
+    "libxell.dll", "libxess_fg.dll",
+#endif
+   
     "uplay_r1_loader64.dll", "d3dcompiler_43.dll", "d3dcompiler_47.dll", "d3dx9_43.dll", "d3dx11_43.dll",
     "wtsapi32.dll", "wintrust.dll", "comctl32.dll", "gdiplus.dll", "rpcrt4.dll", "secur32.dll",
     "netapi32.dll", "wininet.dll", "oleacc.dll", "avrt.dll", "powrprof.dll", "dxva2.dll", "pdh.dll",
@@ -561,7 +566,7 @@ static void GetEnvironmentStringsW_(CPU *c)
 }
 static void FreeEnvironmentStringsW_(CPU *c) { free(AP(0)); RET(1); }
 
-static const char *exe_win = "C:\\Game\\ds.exe";
+static const char *exe_win = W64_GAME_EXE_WIN;
 static char *g_cmdline_a;
 static uint16_t *g_cmdline_w;
 static void cmdline_init(void)

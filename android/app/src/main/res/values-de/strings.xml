@@ -138,6 +138,9 @@
     <string name="opt_fsr_mode_note">Qualität ist schärfer, Leistung ist schneller. Ersetzt bei jedem Start die Auswahl im Menü des Spiels</string>
     <string name="val_ingame">Wie im Spiel</string>
     <string name="opt_upscaler_no">FSR 4 geht nicht mit dem Übersetzer Cranelift</string>
+    <string name="opt_meter">FPS-Anzeige</string>
+    <string name="opt_meter_note">Zeigt die echten Bilder des Spiels, ohne die erzeugten</string>
+    <string name="val_on">An</string>
     <string name="opt_clock">Grafiktakt</string>
     <string name="opt_clock_note">Volle Leistung ist schneller, aber wärmer</string>
     <string name="opt_fg_note">Fügt Bilder für flüssigere Bewegung ein</string>
@@ -200,4 +203,6 @@
     <string name="steam_timeout">Niemand hat die Anmeldung bestätigt. Versuche es erneut.</string>
     <string name="opt_licenses">Lizenzen</string>
     <string name="opt_licenses_note">Die Open-Source-Projekte in dieser App</string>
+    <string name="keep_open_channel">Spiel offen</string>
+    <string name="keep_open_text">Das Spiel ist offen. Zum Zurückkehren tippen.</string>
 </resources>

@@ -63,6 +63,17 @@ static bool probeVulkanDriverHasAdapter(void* gipaRaw, std::string* outName = nu
             VkPhysicalDeviceProperties props{};
             getProps(dev, &props);
             *outName = props.deviceName;
+            /* Turnip names newer chips "Adreno (TM) 840" without its own name in it: go by the driver id */
+            auto getProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(gipa(inst, "vkGetPhysicalDeviceProperties2"));
+            if (getProps2 && props.apiVersion >= VK_API_VERSION_1_2 && outName->find("Turnip") == std::string::npos) {
+                VkPhysicalDeviceDriverProperties drv{};
+                drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+                VkPhysicalDeviceProperties2 p2{};
+                p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                p2.pNext = &drv;
+                getProps2(dev, &p2);
+                if ((int)drv.driverID == 18 /* VK_DRIVER_ID_MESA_TURNIP, missing in older headers */) *outName = "Turnip " + *outName;
+            }
         }
     }
     if (destroyInst) destroyInst(inst, nullptr);

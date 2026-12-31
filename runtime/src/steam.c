@@ -2,6 +2,7 @@
  * steam.c - steam_api64.dll offline shim. Ownership is checked with Steam by the launcher.
  */
 #include "w64.h"
+#include "game_profile.h"
 #include <dirent.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -194,7 +195,7 @@ static void SteamAPI_RunCallbacks_(CPU *c)
         g_stats_pending = 0;
         /* UserStatsReceived_t { uint64 m_nGameID; EResult m_eResult; CSteamID m_steamIDUser; } */
         uint8_t st[24] = {0};
-        uint64_t gameid = 1850570, user = local_steamid();
+        uint64_t gameid = W64_STEAM_APPID, user = local_steamid();
         int32_t ok = 1;                                       /* k_EResultOK, no stats stored yet */
         memcpy(st, &gameid, 8); memcpy(st + 8, &ok, 4); memcpy(st + 16, &user, 8);
         uint64_t vt = rd64(g_cb_stats_received);
@@ -351,6 +352,7 @@ static void method(CPU *c)
                 steam_save_path(fn, sp, sizeof sp);
                 FILE *fp = fopen(sp, "rb");
                 if (fp) {
+                    { void w64_arena_writable(void *p, size_t n); w64_arena_writable(buf, (size_t)sz); }     /* k32_sync.c */
                     r = (uint64_t)fread(buf, 1, (size_t)sz, fp);
                     fclose(fp);
                     w64_log("[steam] RemoteStorage FileRead(%s, %d B) -> %llu", fn, sz, (unsigned long long)r);
@@ -389,6 +391,7 @@ static void method(CPU *c)
                     if (fseek(fp, (long)off, SEEK_SET) == 0 && sz > 0) {
                         rbuf = (uint8_t *)malloc(sz);
                         if (rbuf) {
+                            { void w64_arena_writable(void *p, size_t n); w64_arena_writable(rbuf, sz); }
                             got = (uint32_t)fread(rbuf, 1, sz, fp);
                             er = 1; /* k_EResultOK */
                         }

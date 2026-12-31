@@ -1,3 +1,25 @@
+--- a/libs/vkd3d-common/platform.c
++++ b/libs/vkd3d-common/platform.c
+@@ -23,6 +23,7 @@
+ 
+ #include <assert.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ 
+ static bool vkd3d_parse_linux_release(const char *release, uint32_t *major, uint32_t *minor, uint32_t *patch)
+ {
+@@ -70,7 +71,10 @@
+     char *name, *p, *real_path = NULL;
+ 
+ #ifdef __ANDROID__
+-    name = getprogname();
++    /* hp: the process carries the Android app's name; the launcher passes the game's .exe name, so that the
++     * per-game and per-engine workarounds are found. */
++    if (!(name = getenv("HP_EXE_NAME")) || !*name)
++        name = (char *)getprogname();
+ #else
+     if ((name = strrchr(program_invocation_name, '/')))
+     {
 --- a/libs/vkd3d/command.c
 +++ b/libs/vkd3d/command.c
 @@ -27,6 +27,18 @@
@@ -404,6 +426,25 @@
  #ifdef _WIN32
      VK_EXTENSION(KHR_EXTERNAL_MEMORY_WIN32, KHR_external_memory_win32),
      VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_WIN32, KHR_external_semaphore_win32),
+--- a/libs/vkd3d/device_workarounds.c
++++ b/libs/vkd3d/device_workarounds.c
+@@ -287,6 +287,16 @@
+     if (engine_class == VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN)
+         engine_class = vkd3d_get_engine_version_from_static_db(app, appid, &engine_major, &engine_minor, &engine_patch);
+ 
++    /* hp: HP_UE=5.4: Unreal Engine version given by the launcher (there is no Windows module to read it from) */
++    if (engine_class == VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN && getenv("HP_UE") &&
++            sscanf(getenv("HP_UE"), "%u.%u", &engine_major, &engine_minor) >= 1)
++    {
++        engine_class = VKD3D_APPLICATION_ENGINE_CLASS_UNREAL_ENGINE;
++        vkd3d_application_version = engine_major == 5 ? VKD3D_APPLICATION_VERSION_ENGINE_UNREAL_ENGINE_5 :
++                VKD3D_APPLICATION_VERSION_ENGINE_UNREAL_ENGINE_4;
++        ERR("hp: Unreal Engine %u.%u, engine workarounds on\n", engine_major, engine_minor);
++    }
++
+     if (engine_class == VKD3D_APPLICATION_ENGINE_CLASS_UNKNOWN)
+     {
+         if ((engine_class = vkd3d_get_engine_version(&engine_major, &engine_minor, &engine_patch)))
 --- a/libs/vkd3d/heap.c
 +++ b/libs/vkd3d/heap.c
 @@ -73,9 +73,56 @@
@@ -502,10 +543,69 @@
          vkd3d_free(object);
 --- a/libs/vkd3d/memory.c
 +++ b/libs/vkd3d/memory.c
-@@ -897,6 +897,45 @@
+@@ -897,6 +897,104 @@
      }
  }
  
++#ifdef __ANDROID__
++#include <sys/mman.h>
++#ifndef MADV_PAGEOUT
++#define MADV_PAGEOUT 21
++#endif
++/* hp: graphics memory cannot be swapped and grows faster than Android swaps, so the low-memory killer
++ * stops the game with swap still free. When memory runs low, push this process's own anonymous memory
++ * out to swap and give the kernel a moment before the next allocation. HP_SWAPOUT=0 turns it off, 2 only waits (something else frees memory). */
++static uint64_t hp_mem_available_mb(void)
++{
++    char line[128]; unsigned long long kb = 0; FILE *f = fopen("/proc/meminfo", "r");
++    if (!f) return ~0ull;
++    while (fgets(line, sizeof(line), f)) if (sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
++    fclose(f);
++    return kb ? kb >> 10 : ~0ull;
++}
++
++uint64_t hp_vkd3d_live_bytes(void);
++static void hp_swap_out(uint64_t size)
++{
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    static struct timespec last; static int off = -1; static uint64_t peak;
++    struct timespec now, t; uint64_t before, after, bytes = 0; char line[512]; FILE *f; int i;
++    if (off < 0) { const char *e = getenv("HP_SWAPOUT"); off = e && e[0] == '0' ? 1 : e && e[0] == '2' ? 2 : 0; }
++    /* Expedition 33 frees and makes buffers in every frame: only graphics memory beyond the most there has been so far is new pressure */
++    if (off == 2)
++    {
++        size += hp_vkd3d_live_bytes();
++        if (size <= __atomic_load_n(&peak, __ATOMIC_RELAXED)) return;
++        __atomic_store_n(&peak, size, __ATOMIC_RELAXED);
++    }
++    if (off == 1 || (before = hp_mem_available_mb()) >= 1024) return;
++    pthread_mutex_lock(&mu);
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    if (!off && (!last.tv_sec || now.tv_sec - last.tv_sec >= 3) && (f = fopen("/proc/self/maps", "r")))
++    {
++        while (fgets(line, sizeof(line), f))
++        {
++            unsigned long long a, b, off_, ino; char perm[8], dev[16]; int n = 0;
++            if (sscanf(line, "%llx-%llx %7s %llx %15s %llu %n", &a, &b, perm, &off_, dev, &ino, &n) < 6) continue;
++            if (ino || perm[0] != 'r' || perm[1] != 'w' || perm[3] != 'p' || b - a < (256u << 10)) continue;
++            if (n && line[n] && line[n] != '\n' && strncmp(line + n, "[anon:", 6)) continue;
++            if (strstr(line, "stack")) continue;
++            if (!madvise((void *)(uintptr_t)a, (size_t)(b - a), MADV_PAGEOUT)) bytes += b - a;
++        }
++        fclose(f);
++        clock_gettime(CLOCK_MONOTONIC, &t); last = t; after = hp_mem_available_mb();
++        ERR("hp: swap-out: %"PRIu64" MB of ranges in %ld ms, available %"PRIu64" -> %"PRIu64" MB\n", bytes >> 20,
++                (long)((t.tv_sec - now.tv_sec) * 1000 + (t.tv_nsec - now.tv_nsec) / 1000000), before, after);
++    }
++    for (i = 0; i < (off ? 60 : 20) && (after = hp_mem_available_mb()) < 500; i++)
++    {
++        if (off && i % 8 == 7) { if (after < before + 16) break; before = after; }      /* waiting frees nothing */
++        usleep(25000);
++    }
++    pthread_mutex_unlock(&mu);
++}
++#endif
++
 +__thread int hp_mem_tag;
 +
 +/* hp: live Vulkan device memory by what it is for (hp_mem_tag) and by memory type. Logs every
@@ -548,7 +648,7 @@
  void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_device_memory_allocation *allocation)
  {
      const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-@@ -910,6 +949,7 @@
+@@ -910,6 +996,7 @@
      }
  
      VK_CALL(vkFreeMemory(device->vk_device, allocation->vk_memory, NULL));
@@ -556,7 +656,17 @@
      rebar_budget = !!(device->memory_info.rebar_budget_mask & (1u << allocation->vk_memory_type));
  
      if (rebar_budget || VKD3D_CONFIG_FLAG_IS_SET(LOG_MEMORY_BUDGET))
-@@ -1103,6 +1143,7 @@
+@@ -1090,6 +1177,9 @@
+         /* In case we get address binding callbacks, ensure driver knows it's not a sparse bind that happens async. */
+         vkd3d_address_binding_tracker_mark_user_thread();
+ 
++#ifdef __ANDROID__
++        if (allocate_info.allocationSize >= (1u << 20)) hp_swap_out(allocate_info.allocationSize);
++#endif
+         vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, &allocation->vk_memory));
+         if (vr == VK_SUCCESS)
+             break;
+@@ -1103,6 +1193,7 @@
  
      if (vr == VK_SUCCESS)
      {
@@ -564,7 +674,7 @@
          vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
                  VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_VK_ALLOCATE_MEMORY, allocate_info.allocationSize);
      }
-@@ -1157,6 +1198,7 @@
+@@ -1157,6 +1248,7 @@
  
      allocation->vk_memory_type = allocate_info.memoryTypeIndex;
      allocation->size = size;
@@ -572,7 +682,7 @@
      return S_OK;
  }
  
-@@ -2316,6 +2358,47 @@
+@@ -2316,6 +2408,47 @@
      struct vkd3d_allocate_memory_info alloc_info;
      HRESULT hr;
  
@@ -620,7 +730,7 @@
      memset(&alloc_info, 0, sizeof(alloc_info));
      alloc_info.memory_requirements.memoryTypeBits = ~0u;
      alloc_info.memory_requirements.alignment = info->heap_desc.Alignment;
-@@ -2406,9 +2489,15 @@
+@@ -2406,9 +2539,15 @@
  
      /* Internal buffer allocations should not spuriously fail due to budget.
       * We really want them to be allocated even if we have exceeded budget. */
@@ -1539,7 +1649,77 @@
      (void)pPresentParameters;
  
      /* Defer this to DXVK DXGI since it checks the HWND directly. */
-@@ -2376,6 +2400,8 @@
+@@ -2357,6 +2381,69 @@
+     }
+ }
+ 
++/* hp: `dump=N` in debug.wdrecomp.live: the game's own picture (all channels, before anything of ours), raw, one file a frame.
++ * The copy is recorded with the present and written out four presents later. */
++int hp_dump_frames;
++const char *hp_dump_dir;
++static struct { VkBuffer buffer; struct vkd3d_device_memory_allocation mem; void *map; uint32_t w, h, age, n; int state; } hp_dump;
++static void hp_dump_picture(struct dxgi_vk_swap_chain *chain, VkCommandBuffer vk_cmd, VkImage image)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
++    VkCopyImageToBufferInfo2 info;
++    VkBufferImageCopy2 region;
++    char path[1024];
++    FILE *f;
++
++    if (hp_dump.state == 2 && ++hp_dump.age >= 4)
++    {
++        snprintf(path, sizeof(path), "%s/dump%u_%ux%u.raw", hp_dump_dir ? hp_dump_dir : ".", hp_dump.n++, hp_dump.w, hp_dump.h);
++        if ((f = fopen(path, "wb")))
++        {
++            fwrite(hp_dump.map, 1, (size_t)hp_dump.w * hp_dump.h * 4, f);
++            fclose(f);
++        }
++        ERR("hp: picture %s format %u\n", path, chain->desc.Format);
++        hp_dump.state = 1;
++    }
++    if (hp_dump_frames <= 0 || hp_dump.state == 2 || hp_dump.state < 0)
++        return;
++    hp_dump_frames--;
++    if (!hp_dump.state)
++    {
++        hp_dump.w = chain->desc.Width;
++        hp_dump.h = chain->desc.Height;
++        if (FAILED(vkd3d_create_buffer_explicit_usage(chain->queue->device, VK_BUFFER_USAGE_2_TRANSFER_DST_BIT_KHR,
++                (VkDeviceSize)hp_dump.w * hp_dump.h * 4, "hp-dump", &hp_dump.buffer)) ||
++                FAILED(vkd3d_allocate_internal_buffer_memory(chain->queue->device, hp_dump.buffer,
++                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0, &hp_dump.mem)) ||
++                VK_CALL(vkMapMemory(chain->queue->device->vk_device, hp_dump.mem.vk_memory, 0, VK_WHOLE_SIZE, 0, &hp_dump.map)) != VK_SUCCESS)
++        {
++            ERR("hp: no memory for the picture\n");
++            hp_dump.state = -1;
++            return;
++        }
++    }
++    if (hp_dump.w != chain->desc.Width || hp_dump.h != chain->desc.Height)
++        return;
++    memset(&region, 0, sizeof(region));
++    region.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
++    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
++    region.imageSubresource.layerCount = 1;
++    region.imageExtent.width = hp_dump.w;
++    region.imageExtent.height = hp_dump.h;
++    region.imageExtent.depth = 1;
++    memset(&info, 0, sizeof(info));
++    info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2;
++    info.srcImage = image;
++    info.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    info.dstBuffer = hp_dump.buffer;
++    info.regionCount = 1;
++    info.pRegions = &region;
++    VK_CALL(vkCmdCopyImageToBuffer2(vk_cmd, &info));
++    hp_dump.state = 2;
++    hp_dump.age = 0;
++}
++
+ static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *chain, VkCommandBuffer vk_cmd, uint32_t swapchain_index)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
+@@ -2376,6 +2463,8 @@
       * it is valid, but we need to ignore the blit, just clear backbuffer. */
      resource = chain->user.backbuffers[chain->request.user_index];
      blank_present = vkd3d_atomic_uint32_load_explicit(&resource->initial_layout_transition, vkd3d_memory_order_relaxed) != 0;
@@ -1548,19 +1728,35 @@
  
      if (blank_present)
          WARN("Application is presenting user index %u, but it has never been rendered to.\n", chain->request.user_index);
-@@ -2419,6 +2445,9 @@
+@@ -2419,6 +2508,22 @@
      blit_command = !blank_present &&
              viewport.width == (float)chain->present.backbuffer_width &&
              viewport.height == (float)chain->present.backbuffer_height;
 +    /* hp: a generated frame is always copied (it has no view for the draw path), stretched if needed. */
 +    if (hp_fg_src_image)
 +        blit_command = true;
++    /* hp: HP_OPAQUE=1: the game leaves alpha 0 in its picture (Unreal does). Windows ignores that, Android shows it black, so
++     * draw it (the shader writes alpha 1) and don't copy it. The picture dump needs the copy. */
++    else
++    {
++        static int opaque = -1;
++        if (opaque < 0)
++        {
++            const char *e = getenv("HP_OPAQUE");
++            opaque = e && *e == '1';
++        }
++        if (opaque && hp_dump_frames <= 0 && hp_dump.state != 2)
++            blit_command = false;
++    }
  
      memset(&dep_info, 0, sizeof(dep_info));
      dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-@@ -2442,11 +2471,11 @@
+@@ -2440,13 +2545,13 @@
+         image_barrier[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+ 
          image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
-         image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+-        image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
++        image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
          image_barrier[1].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
 -        image_barrier[1].oldLayout = user_backbuffer->common_layout;
 +        image_barrier[1].oldLayout = hp_fg_src_image ? VK_IMAGE_LAYOUT_GENERAL : user_backbuffer->common_layout;
@@ -1572,7 +1768,7 @@
          image_barrier[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
          image_barrier[1].subresourceRange.levelCount = 1;
          image_barrier[1].subresourceRange.layerCount = 1;
-@@ -2498,7 +2527,7 @@
+@@ -2498,11 +2603,13 @@
          blit.dstOffsets[1].y = (int)chain->present.backbuffer_height;
          blit.dstOffsets[1].z = 1;
  
@@ -1581,7 +1777,19 @@
                  VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                  chain->present.vk_backbuffer_images[swapchain_index],
                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-@@ -2551,7 +2580,7 @@
+                 1, &blit, VK_FILTER_LINEAR));
++        if (!hp_fg_src_image)
++            hp_dump_picture(chain, vk_cmd, user_backbuffer->res.vk_image);
+     }
+     else
+     {
+@@ -2546,12 +2653,12 @@
+ 		image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
+         image_barrier[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+ 
+-        image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
++        image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT;
+         image_barrier[1].srcAccessMask = VK_ACCESS_2_NONE;
          image_barrier[1].dstStageMask = VK_PIPELINE_STAGE_2_NONE;
          image_barrier[1].dstAccessMask = VK_ACCESS_2_NONE;
          image_barrier[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -1590,7 +1798,7 @@
      }
      else
      {
-@@ -2924,6 +2953,164 @@
+@@ -2924,6 +3031,164 @@
      return use_present_timing_target;
  }
  
@@ -1755,7 +1963,7 @@
  static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chain, uint64_t present_count, unsigned int retry_counter)
  {
      const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
-@@ -2951,7 +3138,7 @@
+@@ -2951,7 +3216,7 @@
      VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
  
      /* Handle any errors and retry as needed. If we cannot make meaningful forward progress, just give up and retry later. */
@@ -1764,7 +1972,7 @@
          chain->present.force_swapchain_recreation = true;
      if (vr < 0)
          dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
-@@ -3067,6 +3254,34 @@
+@@ -3067,6 +3332,34 @@
              vk_prepend_struct(&present_info, &timings_info);
      }
  
@@ -1799,7 +2007,7 @@
      vk_queue = vkd3d_queue_acquire(chain->queue->vkd3d_queue);
      VKD3D_REGION_BEGIN(queue_present);
      vr = VK_CALL(vkQueuePresentKHR(vk_queue, &present_info));
-@@ -3095,7 +3310,7 @@
+@@ -3095,7 +3388,7 @@
              chain->present.present_id_valid ? chain->present.present_id : 0);
  
      /* Handle any errors and retry as needed. If we cannot make meaningful forward progress, just give up and retry later. */
@@ -1808,7 +2016,7 @@
          chain->present.force_swapchain_recreation = true;
      if (vr < 0)
          dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
-@@ -3149,11 +3364,810 @@
+@@ -3149,11 +3442,810 @@
      }
  }
  
@@ -2619,7 +2827,7 @@
  
      next_present_count = chain->present.present_count + 1;
      next_request = &chain->request_ring[next_present_count % ARRAY_SIZE(chain->request_ring)];
-@@ -3174,9 +4188,15 @@
+@@ -3174,9 +4266,15 @@
      chain->present.present_id_valid = false;
      chain->present.present_target_enabled = false;
  
@@ -2635,7 +2843,7 @@
  
      /* When this is signalled, lets main thread know that it's safe to free user buffers.
       * Signal this just once on the outside since we might have retries, which complicates command buffer recycling. */
-@@ -3642,7 +4662,19 @@
+@@ -3642,7 +4740,19 @@
  
          if (vkd3d_native_sync_handle_is_valid(chain->frame_latency_event))
          {

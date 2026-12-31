@@ -17,7 +17,7 @@ use std::sync::Mutex;
 
 pub const CACHE_MAGIC: &[u8; 8] = b"WDJIT001";
 /// v2: VEX/AVX lowering + YMM upper-half state (code compiled by v1 lacks both).
-pub const CACHE_VERSION: u32 = 13;
+pub const CACHE_VERSION: u32 = 15;
 pub const RECORD_MAGIC: u32 = 0x5245_4331; // "REC1"
 
 pub const FLAG_EH: u32 = 4;

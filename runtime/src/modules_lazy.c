@@ -10,7 +10,17 @@ static const uint32_t k_zero_disp = 0;
 #include "game_profile.h"
 
 const w64_modspec_t w64_modspecs[] = {
-#if defined(W64_GAME_DS)
+#if defined(W64_GAME_E33)
+    /* Expedition 33 (GOG 1.5.6, build 68322). The vendor libraries (DLSS, Streamline, XeSS, Aftermath, OpenImageDenoise)
+     * are deliberately not mapped. Vorbis file reading is runtime/src/vorbis.c. Load addresses: docker/recompile/recompile.py */
+    { "sandfallgog-win64-shipping", W64_GAME_EXE_REL,      0x140000000ull, NULL, &k_zero_disp, NULL, 0 },
+    { "libogg_64",         "Engine/Binaries/ThirdParty/Ogg/Win64/VS2015/libogg_64.dll",       0x180000000ull, NULL, &k_zero_disp, NULL, 0 },
+    { "libvorbis_64",      "Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015/libvorbis_64.dll", 0x180100000ull, NULL, &k_zero_disp, NULL, 0 },
+    { "OpenColorIO_2_3",   "Sandfall/Binaries/Win64/OpenColorIO_2_3.dll",                     0x181000000ull, NULL, &k_zero_disp, NULL, 0 },
+    /* the game stops when these are missing */
+    { "amd_fidelityfx_upscaler_dx12", "Sandfall/Binaries/Win64/amd_fidelityfx_upscaler_dx12.dll",               0x182000000ull, NULL, &k_zero_disp, NULL, 0 },
+    { "amd_fidelityfx_framegeneration_dx12", "Sandfall/Binaries/Win64/amd_fidelityfx_framegeneration_dx12.dll", 0x183000000ull, NULL, &k_zero_disp, NULL, 0 },
+#elif defined(W64_GAME_DS)
     /* Death Stranding Director's Cut (Steam build 13300582), from tools/pe_gap.py
      * (port/ds_import_gap.md). ds.exe imports bink2w64 / dxcompiler / steam_api64 via
      * delay-load; Oodle is LoadLibrary'd for archive decompression. Vendor upscalers

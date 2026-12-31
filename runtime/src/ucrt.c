@@ -491,7 +491,8 @@ static void ucrt_fopen_s_(CPU *c)
 }
 static void ucrt_fclose_(CPU *c) { FILE *f = ucrt_fp(A(0)); RET((uint32_t)(f && f != stdin && f != stdout && f != stderr ? fclose(f) : 0)); }
 static void ucrt_fflush_(CPU *c) { FILE *f = A(0) ? ucrt_fp(A(0)) : NULL; RET((uint32_t)fflush(f)); }
-static void ucrt_fread_(CPU *c) { FILE *f = ucrt_fp(A(3)); RET(f ? fread(AP(0), (size_t)A(1), (size_t)A(2), f) : 0); }
+void w64_arena_writable(void *p, size_t n);
+static void ucrt_fread_(CPU *c) { FILE *f = ucrt_fp(A(3)); w64_arena_writable(AP(0), (size_t)A(1) * (size_t)A(2)); RET(f ? fread(AP(0), (size_t)A(1), (size_t)A(2), f) : 0); }
 static void ucrt_fwrite_(CPU *c) { FILE *f = ucrt_fp(A(3)); RET(f ? fwrite(AP(0), (size_t)A(1), (size_t)A(2), f) : 0); }
 static void ucrt_fseeki64_(CPU *c) { FILE *f = ucrt_fp(A(0)); RET((uint32_t)(f ? fseeko(f, (off_t)(int64_t)A(1), AI(2)) : -1)); }
 static void ucrt_ftell_(CPU *c) { FILE *f = ucrt_fp(A(0)); RET((uint64_t)(f ? ftello(f) : -1)); }

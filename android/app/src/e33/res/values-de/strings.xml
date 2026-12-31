@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Expedition 33: replaces the texts of src/main that name Death Stranding (build.gradle.kts) -->
+<resources>
+    <string name="app_name">Expedition 33 PC</string>
+    <string name="boot_jit_title">Starte Expedition 33…</string>
+    <string name="status_no_data">Importiere zum Start deine eigene GOG-Kopie. Wie das geht, steht in der Anleitung.</string>
+    <string name="btn_import_steam">GOG-Version importieren</string>
+    <string name="steam_import_msg">Wähle den Expedition-33-Ordner, den du von deinem PC kopiert hast (mit dem Ordner Sandfall darin).\n\nEr wird kopiert nach: %1$s (%2$.0f GB frei, etwa 45 GB nötig).\n\nNoch nicht vom PC kopiert? Öffne die Anleitung.</string>
+    <string name="steam_import_again">Das Spiel ist schon installiert (%1$s). Ein erneuter Import kopiert nur fehlende oder geänderte Dateien an dieselbe Stelle.\n\nWähle den Expedition-33-Ordner, den du von deinem PC kopiert hast (mit dem Ordner Sandfall darin).</string>
+    <string name="status_other_version">Das ist eine andere Spielversion als die getestete und startet vielleicht nicht.</string>
+    <string name="how_title">So importierst du die GOG-Version</string>
+    <string name="how_text">Du brauchst deine eigene GOG-Kopie von Clair Obscur: Expedition 33.\n\n1. Installiere das Spiel auf deinem PC.\n\n2. Kopiere den ganzen Spielordner (etwa 45 GB) auf ein USB-Laufwerk oder eine SD-Karte. Nimm exFAT: FAT32 kann so große Dateien nicht speichern.\n\n3. Schließe es an dieses Gerät an, tippe auf GOG-Version importieren und wähle den Spielordner.\n\nOhne zweite Kopie: Verbinde dieses Gerät per USB mit dem PC und kopiere den Inhalt des Spielordners direkt nach:\n%1$s\n\nSpielstände auf diesem Gerät:\n%2$s\n\nDas Spiel läuft nur mit umgewandeltem Code, den dein PC aus deiner eigenen Kopie macht.</string>
+    <string name="help_text">Benötigt wird deine eigene PC-Kopie von Clair Obscur: Expedition 33 (GOG-Version; ca. 45 GB).\n\nImport-Ziel (%1$s, %2$.1f GB frei):\n%3$s\n\nDu kannst den PC-Ordner auch direkt per USB/SD-Karte in einen der App-Ordner oder den OBB-Ordner kopieren:\n%4$s\n\nSpielstände:\n%5$s\n\nKonfiguration:\n%6$s</string>
+</resources>

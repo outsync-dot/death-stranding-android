@@ -2629,7 +2629,11 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             Mnemonic::Nop | Mnemonic::Fnop | Mnemonic::Prefetcht0 | Mnemonic::Prefetcht1
             | Mnemonic::Prefetcht2 | Mnemonic::Prefetchnta | Mnemonic::Prefetchw
             | Mnemonic::Pause | Mnemonic::Lfence | Mnemonic::Sfence | Mnemonic::Mfence => {
-                if matches!(m, Mnemonic::Pause | Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence) {
+                // PAUSE orders nothing on x86, it only rests a waiting core: a hint here too, not a barrier.
+                if m == Mnemonic::Pause {
+                    self.b.ins().sequence_point();
+                }
+                if matches!(m, Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence) {
                     self.b.ins().fence();
                 }
                 return Ok(false);
@@ -5651,6 +5655,44 @@ mod tests {
             ("vbroadcastss xmm mem", |a| a.vbroadcastss(xmm1, dword_ptr(rcx + 4))),
             ("vpsrlq imm / vpxor alias", |a| { a.vpsrlq(xmm1, xmm2, 7)?; a.vpxor(xmm3, xmm4, xmm3) }),
             ("vcmpps lt", |a| a.vcmpps(xmm1, xmm2, xmm3, 1)),
+            // all 32 compare modes on less / equal / greater / not a number
+            ("vcmp all predicates", |a| {
+                for (k, (x, y)) in [(1.0f32, 2.0f32), (3.0, 3.0), (5.0, 4.0), (f32::NAN, 1.0)].into_iter().enumerate() {
+                    a.mov(dword_ptr(rcx + 4 * k as i32), x.to_bits() as i32)?;
+                    a.mov(dword_ptr(rcx + 16 + 4 * k as i32), y.to_bits() as i32)?;
+                }
+                a.vmovups(xmm1, xmmword_ptr(rcx))?;
+                a.vmovups(xmm2, xmmword_ptr(rcx + 16))?;
+                a.vinsertf128(ymm1, ymm1, xmm2, 1)?;
+                a.vperm2f128(ymm2, ymm1, ymm1, 1)?;
+                a.vcvtps2pd(ymm3, xmm1)?;
+                a.vcvtps2pd(ymm4, xmm2)?;
+                a.xor(eax, eax)?;
+                for p in 0..32u32 {
+                    a.vcmpps(ymm5, ymm1, ymm2, p)?;
+                    a.vmovmskps(edx, ymm5)?;
+                    a.imul_3(rax, rax, 1_000_003)?;
+                    a.add(rax, rdx)?;
+                    a.vcmppd(ymm6, ymm3, ymm4, p)?;
+                    a.vmovmskpd(edx, ymm6)?;
+                    a.imul_3(rax, rax, 1_000_003)?;
+                    a.add(rax, rdx)?;
+                    a.vcmpss(xmm7, xmm1, xmm2, p)?;
+                    a.vmovd(edx, xmm7)?;
+                    a.imul_3(rax, rax, 1_000_003)?;
+                    a.add(rax, rdx)?;
+                    a.vcmpsd(xmm8, xmm3, xmm4, p)?;
+                    a.vmovq(rdx, xmm8)?;
+                    a.imul_3(rax, rax, 1_000_003)?;
+                    a.add(rax, rdx)?;
+                    a.vpermilps(xmm9, xmm1, 0xFF)?;
+                    a.vcmpss(xmm9, xmm9, xmm2, p)?;
+                    a.vmovd(edx, xmm9)?;
+                    a.imul_3(rax, rax, 1_000_003)?;
+                    a.add(rax, rdx)?;
+                }
+                a.vmovq(xmm10, rax)
+            }),
             ("vblendvps / vblendvpd", |a| { a.vblendvps(xmm6, xmm7, xmm4, xmm0)?; a.vblendvpd(xmm1, xmm2, xmmword_ptr(rcx), xmm3) }),
             ("vpblendvb alias", |a| a.vpblendvb(xmm1, xmm2, xmm1, xmm5)),
             ("vblendvps ymm", |a| a.vblendvps(ymm1, ymm2, ymm3, ymm4)),
@@ -5685,6 +5727,40 @@ mod tests {
             ("vcvttpd2dq ymm", |a| { a.vcvttpd2dq(xmm1, ymm2)?; a.vcvttpd2dq(xmm3, ymmword_ptr(rcx)) }),
             ("vcvtpd2dq ymm", |a| a.vcvtpd2dq(xmm4, ymm5)),
             ("vpmovsxwd/zxwd ymm", |a| { a.vpmovsxwd(ymm1, xmm2)?; a.vpmovzxwd(ymm3, xmmword_ptr(rcx + 48)) }),
+            // ---- forms Expedition 33 needs ----
+            ("vbroadcastsd", |a| a.vbroadcastsd(ymm1, qword_ptr(rcx + 24))),
+            ("vshufpd ymm selectors", |a| { a.vshufpd(ymm1, ymm2, ymm3, 0x9)?; a.vshufpd(ymm4, ymm5, ymm4, 0x6)?; a.vshufpd(ymm6, ymm7, ymmword_ptr(rcx), 0xD) }),
+            ("vblendps/pd ymm", |a| { a.vblendps(ymm1, ymm2, ymm3, 0x2D)?; a.vblendpd(ymm4, ymm5, ymm4, 0x6)?; a.vblendps(ymm6, ymm7, ymmword_ptr(rcx + 8), 0xC1) }),
+            ("vpermilpd imm", |a| { a.vpermilpd(xmm1, xmm2, 1)?; a.vpermilpd(ymm3, ymm4, 0x9)?; a.vpermilpd(ymm5, ymmword_ptr(rcx + 8), 0x6) }),
+            ("vpermilpd var", |a| { a.vpermilpd(xmm1, xmm2, xmm3)?; a.vpermilpd(ymm4, ymm5, ymm6)?; a.vpermilpd(ymm7, ymm7, ymmword_ptr(rcx + 32)) }),
+            ("vmovmsk ymm", |a| { a.vmovmskps(eax, ymm2)?; a.vmovd(xmm1, eax)?; a.vmovmskpd(eax, ymm3)?; a.vmovd(xmm2, eax)?; a.vmovmskps(rax, ymm9)?; a.vmovq(xmm3, rax) }),
+            ("vmaskmov load", |a| { a.vmaskmovps(ymm1, ymm2, ymmword_ptr(rcx))?; a.vmaskmovpd(ymm3, ymm3, ymmword_ptr(rcx + 16))?; a.vmaskmovps(xmm4, xmm5, xmmword_ptr(rcx + 4))?; a.vmaskmovpd(xmm6, xmm7, xmmword_ptr(rcx)) }),
+            ("vmaskmov store", |a| { a.vmaskmovps(ymmword_ptr(rcx), ymm2, ymm1)?; a.vmaskmovpd(ymmword_ptr(rcx + 32), ymm3, ymm4)?; a.vmaskmovps(xmmword_ptr(rcx + 64), xmm5, xmm6) }),
+            // fully masked off: the address is not mapped and must not be touched
+            ("vmaskmov no access", |a| { a.vxorps(ymm1, ymm1, ymm1)?; a.xor(eax, eax)?; a.vmaskmovps(ymm2, ymm1, ymmword_ptr(rax + 64))?; a.vmaskmovpd(ymmword_ptr(rax + 64), ymm1, ymm3) }),
+            ("vtest flags", |a| {
+                a.xor(eax, eax)?; a.xor(edx, edx)?;
+                a.vtestps(ymm1, ymm2)?; a.setz(al)?; a.setb(dl)?; a.vmovd(xmm8, eax)?; a.vmovd(xmm9, edx)?;
+                a.vtestpd(ymm3, ymm4)?; a.setz(al)?; a.setb(dl)?; a.vmovd(xmm10, eax)?; a.vmovd(xmm11, edx)?;
+                a.vptest(ymm5, ymm5)?; a.setz(al)?; a.setb(dl)?; a.vmovd(xmm12, eax)?; a.vmovd(xmm13, edx)?;
+                a.vxorps(xmm6, xmm6, xmm6)?; a.vtestps(xmm6, xmm7)?; a.setz(al)?; a.setb(dl)?; a.vmovd(xmm14, eax)?; a.vmovd(xmm15, edx)?;
+                a.vtestps(ymm7, ymm7)?; a.setz(al)?; a.setb(dl)?; a.vmovd(xmm0, eax)?; a.vmovd(xmm1, edx)
+            }),
+            ("vtest high half only", |a| {
+                a.vxorps(xmm1, xmm1, xmm1)?; a.vinsertf128(ymm1, ymm1, xmm3, 1)?; a.xor(eax, eax)?; a.xor(edx, edx)?;
+                a.vptest(ymm1, ymm1)?; a.setz(al)?; a.vmovd(xmm8, eax)?; a.vxorps(xmm4, xmm4, xmm4)?; a.vptest(ymm4, ymm1)?; a.setb(dl)?; a.vmovd(xmm9, edx)
+            }),
+            ("vmovddup ymm", |a| { a.vmovddup(ymm1, ymm2)?; a.vmovddup(ymm3, ymmword_ptr(rcx + 8)) }),
+            ("vcvtps2pd ymm", |a| { a.vcvtps2pd(ymm1, xmm2)?; a.vcvtps2pd(ymm3, xmmword_ptr(rcx + 4))?; a.vcvtps2pd(ymm4, xmm4) }),
+            ("vcvtpd2ps ymm", |a| { a.vcvtps2pd(ymm5, xmm2)?; a.vcvtpd2ps(xmm1, ymm5)?; a.vmovups(ymmword_ptr(rcx), ymm5)?; a.vcvtpd2ps(xmm3, ymmword_ptr(rcx)) }),
+            ("vandpd/vorpd/vroundpd ymm", |a| { a.vandpd(ymm1, ymm2, ymm3)?; a.vorpd(ymm4, ymm5, ymm6)?; a.vroundps(ymm7, ymm8, 1)?; a.vcvtps2pd(ymm9, xmm2)?; a.vroundpd(ymm9, ymm9, 2) }),
+            ("vhaddpd/vunpck/vsqrtpd/vdivpd ymm", |a| { a.vcvtps2pd(ymm1, xmm2)?; a.vcvtps2pd(ymm3, xmm4)?; a.vhaddpd(ymm5, ymm1, ymm3)?; a.vunpckhpd(ymm6, ymm1, ymm3)?; a.vdivpd(ymm7, ymm1, ymm3)?; a.vmulpd(ymm8, ymm1, ymm1)?; a.vsqrtpd(ymm8, ymm8)?; a.vcmppd(ymm9, ymm1, ymm3, 1)?; a.vaddsubpd(ymm10, ymm1, ymm3) }),
+            ("avx2 extras", |a| {
+                if !std::arch::is_x86_feature_detected!("avx2") { return Ok(()); }
+                a.vbroadcastsd(ymm1, xmm2)?; a.vpbroadcastq(ymm3, qword_ptr(rcx + 8))?; a.vpermpd(ymm4, ymm5, 0x2D)?; a.vpermq(ymm6, ymmword_ptr(rcx), 0x93)?;
+                a.vpermps(ymm7, ymm8, ymm9)?; a.vpermd(ymm10, ymm11, ymmword_ptr(rcx + 32))?; a.vpblendd(ymm12, ymm13, ymm14, 0x5A)?; a.vpmovmskb(eax, ymm15)?; a.vmovd(xmm0, eax)?;
+                a.vpminsd(ymm13, ymm14, ymm15)?; a.vpmaxub(ymm14, ymm15, ymm2)?; a.vpcmpgtq(ymm15, ymm8, ymm9)?; a.vpmaskmovd(ymm2, ymm8, ymmword_ptr(rcx))?; a.vphaddd(ymm5, ymm8, ymm9)
+            }),
             ("vzeroupper", |a| { a.vaddps(ymm1, ymm2, ymm3)?; a.vzeroupper() }),
             ("vzeroall", |a| a.vzeroall()),
         ];

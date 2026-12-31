@@ -3,6 +3,7 @@
 The result is made from the game's code: it is for the owner's own devices, never to be shared."""
 import argparse, glob, hashlib, json, os, re, shutil, subprocess, sys, time, zipfile
 
+GAME = "ds"
 FORMAT = 2              # raise together with RecompImporter.FORMAT when the app and the libraries must change together
 EXE_SHA256 = "9d5306d7eb2f5d3135c63accc3e74b8f9b029f9d76112a6aae4a38fdbb4edd2b"     # Steam build 13300582
 CPU = {"new": "-mcpu=cortex-x3+nosve+nosve2",                       # Snapdragon 8 Gen 1 and later
@@ -13,7 +14,27 @@ PARTS = [("oo2core_7_win64.dll", "0x180000000", 40, "recomp_oo2core_7_win64.so")
          ("dxil.dll", "0x184000000", 60, "recomp_dxil.so"),
          ("dxcompiler.dll", "0x182000000", 400, "recomp_dxcompiler.so"),
          ("ds.exe", "0x140000000", 1500, "librecomp.so")]
-CLANG = "/clang/bin/clang --target=aarch64-linux-android29"
+# Clair Obscur: Expedition 33 (GOG build 59786474164607684, version 1.5.6): --game e33, with the GOG folder as /game
+E33_SHA256 = "b9e2f1b10a94d806a187a51de89b5a4b9eccafd81feeaa8dcf86a51e2ac80c01"
+E33 = [("libogg_64.dll", "0x180000000", 8, "recomp_libogg_64.so"),
+       ("libvorbis_64.dll", "0x180100000", 20, "recomp_libvorbis_64.so"),
+       ("opencolorio_2_3.dll", "0x181000000", 80, "recomp_OpenColorIO_2_3.so"),
+       ("amd_fidelityfx_upscaler_dx12.dll", "0x182000000", 40, "recomp_amd_fidelityfx_upscaler_dx12.so"),
+       ("amd_fidelityfx_framegeneration_dx12.dll", "0x183000000", 20, "recomp_amd_fidelityfx_framegeneration_dx12.so"),
+       ("sandfallgog-win64-shipping.exe", "0x140000000", 3000, "librecomp.so")]
+CLANG = os.environ.get("RECOMP_CLANG", "/clang/bin/clang") + " --target=aarch64-linux-android29"      # RECOMP_CLANG: another clang (NDK r29 is faster)
+
+# Profile-guided optimization (needs the clang of NDK r29): RECOMP_PGO=gen builds libraries that count what runs (RECOMP_PROF=<file>
+# on the device, see prof.c next to this file), RECOMP_PGO=<x.profdata> uses the counts. RECOMP_LINK: more linker options.
+PGO = os.environ.get("RECOMP_PGO", "")
+PGO_CC = "" if not PGO else " -mllvm -disable-vp=true " + ("-fprofile-generate" if PGO == "gen" else f"-ffunction-sections -fprofile-use={PGO} -mllvm -pgso=false -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date")
+LINK = os.environ.get("RECOMP_LINK", "").split()
+
+def pgo_objects():
+    if PGO != "gen": return []
+    lib = os.path.dirname(os.environ["RECOMP_CLANG"]) + "/../lib/clang/*/lib/linux/libclang_rt.%s-aarch64-android.a"
+    subprocess.run(CLANG.split() + ["-O2", "-fPIC", "-c", "/prof.c", "-o", "/work/prof.o"], check=True)
+    return ["/work/prof.o"] + glob.glob(lib % "profile") + glob.glob(lib % "builtins")
 
 def die(msg):
     print("\nSTOPPED: " + msg); sys.exit(1)
@@ -22,8 +43,10 @@ def sha256(path):
     with open(path, "rb") as f: return hashlib.file_digest(f, "sha256").hexdigest()
 
 def find(name):
-    for f in os.listdir("/game"):
-        if f.lower() == name: return "/game/" + f
+    for d, _, fs in os.walk("/game"):
+        for f in fs:
+            if f.lower() == name: return os.path.join(d, f)
+        if GAME == "ds": break         # ds.exe is at the top
     die(f"{name} is not in the game folder. Choose the folder that has ds.exe in it.")
 
 def memory_gb():
@@ -34,7 +57,7 @@ def memory_gb():
 
 def convert(src, base, shards, out, jobs, cpu, redo, redo_va):
     cmd = ["llvm_aot", src, out, "--base", base, "--native", "--tso", "1", "--shards", str(shards), "--jobs", str(jobs),
-           "--cc", f"{CLANG} {cpu} -O2 -fno-vectorize -fno-slp-vectorize -fPIC -Wno-override-module"]
+           "--cc", f"{CLANG} {cpu} -O3 -fno-vectorize -fno-slp-vectorize -fPIC -Wno-override-module{PGO_CC}"]
     if redo: cmd += ["--redo", ",".join(redo)]
     if redo_va: cmd += ["--redo-va", ",".join(redo_va)]
     log = open("/out/recompile.log", "a"); shown = -1
@@ -68,8 +91,9 @@ def build(name, base, shards, lib, jobs, cpu):
     objs = [f"{out}/table.o", f"{out}/fallback.o"] + sorted(glob.glob(out + "/shard_*.o")) + sorted(glob.glob(out + "/big_*.o"))
     with open(out + "/objects", "w") as f: f.write("\n".join(objs))
     r = subprocess.run(CLANG.split() + ["-shared", "-nostdlib", "-fuse-ld=lld", "-Wl,-z,max-page-size=16384", "-Wl,-z,defs",
-                       "-o", f"/work/{lib}.so", f"@{out}/objects", "-lm", "-lc", "-ldl"], capture_output=True, text=True)
+                       "-o", f"/work/{lib}.so", f"@{out}/objects"] + pgo_objects() + LINK + ["-lm", "-lc", "-ldl"], capture_output=True, text=True)
     if r.returncode: open("/out/recompile.log", "a").write(r.stderr); die(f"{name} could not be linked, see recompile.log.")
+    if os.environ.get("RECOMP_KEEP"): shutil.copytree(out, f"/out/objects-{lib}", dirs_exist_ok=True)     # to link again with other options
     shutil.rmtree(out)
     print(f"   done in {(time.time() - t) / 60:.1f} min, {os.path.getsize(f'/work/{lib}.so') >> 20} MB")
 
@@ -77,23 +101,26 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument("--device", choices=CPU, default="new"); a.add_argument("--jobs", type=int, default=0)
     a.add_argument("--only", default="", help="comma list of files, for testing"); a.add_argument("--any-version", action="store_true")
+    a.add_argument("--game", choices=("ds", "e33"), default="ds")
     a = a.parse_args()
+    global GAME; GAME = a.game
+    all_parts, main_exe, want = (PARTS, "ds.exe", EXE_SHA256) if GAME == "ds" else (E33, E33[-1][0], E33_SHA256)
     t = time.time(); open("/out/recompile.log", "w").close(); os.makedirs("/work", exist_ok=True)
-    exe = sha256(find("ds.exe"))
-    if exe != EXE_SHA256 and not a.any_version:
-        die("this ds.exe is not Steam build 13300582, the only version this works with. Update the game in Steam, or verify its files there.")
+    exe = sha256(find(main_exe))
+    if exe != want and not a.any_version:
+        die(f"this {main_exe} is not the supported Steam build, the only version this works with. Update the game in Steam, or verify its files there.")
     mem = memory_gb()
     jobs = a.jobs or max(1, min((os.cpu_count() or 2) - 2, int((mem - 1) * 0.95)))
     print(f"Memory for this: {mem:.0f} GB. Compiling {jobs} pieces at a time.")
     if mem < 5: print("That is little memory: this will be slow. Docker Desktop's settings can allow more.")
-    parts = [p for p in PARTS if not a.only or p[0] in a.only.split(",")]
+    parts = [p for p in all_parts if not a.only or p[0] in a.only.split(",")]
     for name, base, shards, lib in parts: build(name, base, shards, lib, jobs, CPU[a.device])
     files = {lib: {"size": os.path.getsize(f"/work/{lib}.so"), "sha256": sha256(f"/work/{lib}.so")} for *_, lib in parts}
-    info = {"format": FORMAT, "game": "ds", "exe_sha256": exe, "device": a.device, "files": files}
-    with zipfile.ZipFile("/out/ds-recompiled.zip.part", "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+    info = {"format": FORMAT, "game": GAME, "exe_sha256": exe, "device": a.device, "files": files}
+    with zipfile.ZipFile(f"/out/{GAME}-recompiled.zip.part", "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         z.writestr("recompiled.json", json.dumps(info, indent=1))
         for lib in files: z.write(f"/work/{lib}.so", lib)
-    os.replace("/out/ds-recompiled.zip.part", "/out/ds-recompiled.zip")
-    print(f"\nFinished in {(time.time() - t) / 60:.0f} min: ds-recompiled.zip ({os.path.getsize('/out/ds-recompiled.zip') >> 20} MB)")
+    os.replace(f"/out/{GAME}-recompiled.zip.part", f"/out/{GAME}-recompiled.zip")
+    print(f"\nFinished in {(time.time() - t) / 60:.0f} min: {GAME}-recompiled.zip ({os.path.getsize(f'/out/{GAME}-recompiled.zip') >> 20} MB)")
 
 main()

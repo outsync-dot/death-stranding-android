@@ -56,6 +56,189 @@ static int g_nfree, g_capfree;
 static pthread_mutex_t g_arena_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_arena_live;
 
+static int in_arena(const void *p) { return g_arena && (const uint8_t *)p >= g_arena && (const uint8_t *)p < g_arena + ARENA; }
+#if defined(__ANDROID__) && defined(W64_GAME_DS)
+/* ---- idle arena memory in a file (Expedition 33, Death Stranding) ----
+ * Pages of the arena can only go to zram, where 4 GB of them still hold ~2 GB of RAM that graphics memory needs. The whole
+ * arena in a file does not work: the kernel keeps writing the busy pages back (100 MB/s) and the game faults on each again.
+ * So busy memory stays in the memfd, and a unit (256 KB) that the kernel has swapped out and nobody touched for a few seconds
+ * is written once to a file in the app's cache folder (unlinked, gone when the game ends) and mapped read-only from there; its
+ * clean pages leave RAM for free. The first write to it faults: w64_arena_fault moves the unit back.
+ * System calls that write into game memory get EFAULT instead of a signal, so they call w64_arena_writable first.
+ * W64_COLD=0 turns it off; it stays off with less than 8 GB of free storage. */
+#include <sys/statvfs.h>
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+#define CU      (256u << 10)
+#define NCU     (ARENA / CU)
+enum { C_MEM, C_MOVING, C_FILE };
+static int g_cold_fd = -1;
+static _Atomic uint8_t g_cst[NCU];              /* where a unit is */
+static _Atomic uint32_t g_cstamp[NCU];          /* last second a system call wrote to it, or it came back */
+static uint8_t g_cidle[NCU];                    /* scans in a row without a page in RAM */
+static atomic_int g_cmu;
+static _Atomic uint64_t g_cout, g_cback; static atomic_long g_cnow;
+static uint32_t cold_sec(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)t.tv_sec; }
+static void cold_lock(void) { struct timespec d = { 0, 50000 }; while (atomic_exchange(&g_cmu, 1)) nanosleep(&d, NULL); }      /* also taken in a signal handler */
+static void cold_unlock(void) { atomic_store(&g_cmu, 0); }
+static int cold_map(uint64_t u, int file)
+{
+    if (mmap(g_arena + u * CU, CU, file ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE | MAP_FIXED,
+             file ? g_cold_fd : g_arena_fd, (off_t)(g_arena_off + u * CU)) == MAP_FAILED) return 0;
+    if (file) madvise(g_arena + u * CU, CU, MADV_RANDOM);       /* no 512 KB read-ahead for a page */
+    return 1;
+}
+static int cold_write(int fd, uint64_t u)       /* the unit as it is mapped now -> the same place in fd */
+{
+    for (size_t n = 0; n < CU;) {
+        ssize_t r = pwrite(fd, g_arena + u * CU + n, CU - n, (off_t)(g_arena_off + u * CU + n));
+        if (r <= 0) { if (r < 0 && errno == EINTR) continue; return 0; }
+        n += (size_t)r;
+    }
+    return 1;
+}
+static void cold_punch(int fd, uint64_t off, uint64_t len)
+{ fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(g_arena_off + off), (off_t)len); }
+static int cold_back(uint64_t u)                /* lock held */
+{
+    if (atomic_load(&g_cst[u]) != C_FILE) return 1;
+    if (!cold_write(g_arena_fd, u) || !cold_map(u, 0)) return 0;
+    atomic_store(&g_cst[u], C_MEM); atomic_store(&g_cstamp[u], cold_sec()); g_cidle[u] = 0;
+    cold_punch(g_cold_fd, u * CU, CU);
+    atomic_fetch_add(&g_cback, 1); atomic_fetch_sub(&g_cnow, 1);
+    return 1;
+}
+/* SIGSEGV handler: 1 = a write to a unit that is (or was just being) moved to the file, run the instruction again */
+int w64_arena_fault(const void *addr, int code)
+{
+    if (g_cold_fd < 0 || code != SEGV_ACCERR || !in_arena(addr)) return 0;
+    int e = errno, ok;
+    cold_lock(); ok = cold_back((uint64_t)((const uint8_t *)addr - g_arena) / CU); cold_unlock();
+    errno = e;
+    return ok;
+}
+void w64_arena_writable(void *p, size_t n)
+{
+    if (g_cold_fd < 0 || !n || !in_arena(p)) return;
+    uint64_t u = (uint64_t)((uint8_t *)p - g_arena) / CU, last = ((uint64_t)((uint8_t *)p - g_arena) + n - 1) / CU;
+    for (uint32_t now = cold_sec(); u <= last && u < NCU; u++) {
+        atomic_store(&g_cstamp[u], now);        /* before the look at the state; cold_out does it the other way round */
+        if (atomic_load(&g_cst[u]) == C_MEM) continue;
+        cold_lock(); cold_back(u); cold_unlock();
+    }
+}
+static int cold_out(uint64_t u)                 /* lock held */
+{
+    uint8_t *a = g_arena + u * CU;
+    atomic_store(&g_cst[u], C_MOVING);
+    if (cold_sec() - atomic_load(&g_cstamp[u]) < 20 && atomic_load(&g_cstamp[u])) { atomic_store(&g_cst[u], C_MEM); return 0; }
+    if (mprotect(a, CU, PROT_READ)) { atomic_store(&g_cst[u], C_MEM); return -1; }
+    if (!cold_write(g_cold_fd, u) || !cold_map(u, 1)) { int e = errno; mprotect(a, CU, PROT_READ | PROT_WRITE); atomic_store(&g_cst[u], C_MEM); errno = e; return -1; }
+    atomic_store(&g_cst[u], C_FILE);
+    cold_punch(g_arena_fd, u * CU, CU);
+    atomic_fetch_add(&g_cout, 1); atomic_fetch_add(&g_cnow, 1);
+    return 1;
+}
+/* pages of the arena given back: off and len in bytes from its start */
+static void arena_punch(uint64_t off, uint64_t len)
+{
+    if (g_cold_fd < 0) { cold_punch(g_arena_fd, off, len); return; }
+    cold_lock();
+    cold_punch(g_arena_fd, off, len);
+    for (uint64_t u = off / CU; u * CU < off + len; u++) {
+        if (atomic_load(&g_cst[u]) != C_FILE) continue;
+        uint64_t s = u * CU < off ? off : u * CU, e = (u + 1) * CU > off + len ? off + len : (u + 1) * CU;
+        cold_punch(g_cold_fd, s, e - s);
+        if (e - s == CU && cold_map(u, 0)) { atomic_store(&g_cst[u], C_MEM); g_cidle[u] = 0; atomic_fetch_sub(&g_cnow, 1); }
+    }
+    cold_unlock();
+}
+static unsigned arena_mem_mb(void)
+{
+    char l[128]; unsigned long long kb = 0; FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return ~0u;
+    while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %llu", &kb) == 1) break;
+    fclose(f);
+    return kb ? (unsigned)(kb >> 10) : ~0u;
+}
+/* what of this process is in RAM right now, by kind (MB) */
+static void arena_report(void)
+{
+    char l[600]; unsigned long long a, b, kb, r[6] = { 0 }; int k = 0;
+    FILE *f = fopen("/proc/self/smaps", "r");
+    if (!f) return;
+    while (fgets(l, sizeof l, f)) {
+        if (sscanf(l, "%llx-%llx ", &a, &b) == 2) k = strstr(l, "w64heap") ? (strstr(l, ".tmp") ? 3 : 0) : strstr(l, "librecomp") ? 1 : strstr(l, ".so") ? 2 : strchr(l, '/') ? 4 : 5;
+        else if (sscanf(l, "Rss: %llu", &kb) == 1) r[k] += kb;
+    }
+    fclose(f);
+    w64_log("[cold] heap %llu MB: %ld in the file; in RAM: heap %llu, its file %llu, game code %llu, libraries %llu, other files %llu, private %llu. Moved out %llu MB, back %llu MB",
+            (unsigned long long)(g_arena_live >> 20), atomic_load(&g_cnow) / (long)((1u << 20) / CU), r[0] >> 10, r[3] >> 10, r[1] >> 10, r[2] >> 10, r[4] >> 10, r[5] >> 10,
+            (unsigned long long)(g_cout * CU >> 20), (unsigned long long)(g_cback * CU >> 20));
+}
+static void *cold_thread(void *arg)
+{
+    unsigned char vec[CU / 4096]; int left = 1; unsigned pushed = 0, npush = 0;
+    (void)arg;
+    prctl(PR_SET_NAME, "cold-heap");
+    for (unsigned n = 1; left; n++) {
+        sleep(1);
+#ifdef W64_GAME_E33
+        if (n % 10 == 0) arena_report();
+#else
+        if (n % 60 == 0) arena_report();        /* reading smaps holds up memory calls of the game for a moment */
+#endif
+        unsigned m0 = arena_mem_mb();
+        if (m0 > 2500) continue;
+        /* Loading fills memory faster than the kernel looks for idle pages: push all of it to zram, what is in use comes
+         * right back (fast), the rest goes to the file below. Not in a loop while the game runs: only after a new shortage. */
+        if (m0 < 1300 && n - pushed >= 4 && (npush < 8 || (m0 < 250 && n - pushed >= 15))) {
+            madvise(g_arena, ARENA, MADV_PAGEOUT);
+            npush++; pushed = n;
+            w64_log("[cold] memory short: heap pushed out, available %u -> %u MB", m0, arena_mem_mb());
+        } else if (m0 > 1800) npush = 0;
+        int moved = 0;
+        for (off_t at = 0; moved < (256 << 20) / (int)CU;) {
+            if ((at = lseek(g_arena_fd, at, SEEK_DATA)) < 0) break;
+            uint64_t u = at <= (off_t)g_arena_off ? 0 : (uint64_t)(at - (off_t)g_arena_off) / CU;
+            if (u >= NCU) break;
+            at = (off_t)(g_arena_off + (u + 1) * CU);
+            if (atomic_load(&g_cst[u]) != C_MEM || mincore(g_arena + u * CU, CU, vec)) continue;
+            int in = 0;
+            for (unsigned i = 0; i < CU / 4096; i++) in += vec[i] & 1;
+            if (in > 2) { g_cidle[u] = 0; continue; }
+            if (++g_cidle[u] < 3) continue;
+            g_cidle[u] = 0;
+            cold_lock(); int r = cold_out(u); cold_unlock();
+            if (r < 0) { w64_log("[cold] stopped: %s", strerror(errno)); left = 0; break; }
+            moved += r;
+        }
+        if (moved) { sync_file_range(g_cold_fd, 0, 0, SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER); posix_fadvise(g_cold_fd, 0, 0, POSIX_FADV_DONTNEED); }
+    }
+    return NULL;
+}
+static void cold_start(void)
+{
+    const char *e = getenv("W64_COLD"), *dir = getenv("WD_VK_TEMP_DIR");
+    char p[1024]; struct statvfs v; pthread_t t;
+    if ((e && !atoi(e)) || !dir || !*dir) return;
+    if (!getenv("W64_RECOMP")) { w64_log("[cold] off: only with recompiled game code"); return; }  /* the translators have their own fault handler */
+    if (statvfs(dir, &v) || (unsigned long long)v.f_bavail * v.f_frsize < (8ull << 30)) { w64_log("[cold] off: less than 8 GB of free storage"); return; }
+    snprintf(p, sizeof p, "%s/w64heap.tmp", dir);
+    int fd = open(p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) unlink(p);
+    if (fd < 0 || ftruncate(fd, (off_t)(ARENA + GRAN))) { w64_log("[cold] off: %s", strerror(errno)); if (fd >= 0) close(fd); return; }
+    g_cold_fd = fd;
+    w64_log("[cold] idle game memory goes to a file in %s", dir);
+    if (!pthread_create(&t, NULL, cold_thread, NULL)) pthread_detach(t);
+}
+#else
+void w64_arena_writable(void *p, size_t n) { (void)p; (void)n; }
+static void arena_punch(uint64_t off, uint64_t len)
+{ fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(g_arena_off + off), (off_t)len); }
+#endif
+
 static int arena_on(void)
 {
     if (g_arena_state) return g_arena_state > 0;
@@ -81,6 +264,9 @@ static int arena_on(void)
                     g_arena = a; g_arena_off = off; g_arena_fd = fd; g_arena_state = 1;
                     g_capfree = 1024; g_free = malloc(sizeof *g_free * (size_t)g_capfree);
                     g_free[0].start = 0; g_free[0].len = ARENA / GRAN; g_nfree = 1;
+#if defined(__ANDROID__) && defined(W64_GAME_DS)
+                    cold_start();
+#endif
                     w64_log("[lowmem] big allocations (>= %u KB) in a %llu GB memfd arena", BIG_MIN >> 10, (unsigned long long)(ARENA >> 30));
                 }
             }
@@ -108,7 +294,6 @@ static int va_memfd_on(void)
     }
     return g_va_memfd_state > 0;
 }
-static int in_arena(const void *p) { return g_arena && (const uint8_t *)p >= g_arena && (const uint8_t *)p < g_arena + ARENA; }
 static void *arena_alloc(size_t bytes)
 {
     uint64_t need = (bytes + GRAN - 1) / GRAN;
@@ -128,7 +313,7 @@ static void *arena_alloc(size_t bytes)
 static void arena_free(void *p, size_t bytes)
 {
     uint64_t st = (uint64_t)((uint8_t *)p - g_arena) / GRAN, len = (bytes + GRAN - 1) / GRAN;
-    fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(g_arena_off + st * GRAN), (off_t)(len * GRAN));
+    arena_punch(st * GRAN, len * GRAN);
     pthread_mutex_lock(&g_arena_mu);
     g_arena_live -= len * GRAN;
     int i = 0;
@@ -429,8 +614,7 @@ static void VirtualFree_(CPU *c)
         uint64_t sz = (A(1) + (addr - a0) + 0xFFF) & ~0xFFFull;
         if (sz) {
             if (in_arena((void *)(uintptr_t)a0)) {
-                uint64_t off = g_arena_off + (a0 - (uint64_t)(uintptr_t)g_arena);
-                fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)sz);
+                arena_punch(a0 - (uint64_t)(uintptr_t)g_arena, sz);
             } else {
                 madvise((void *)(uintptr_t)a0, sz, MADV_DONTNEED);
             }

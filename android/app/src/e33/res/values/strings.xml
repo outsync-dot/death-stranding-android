@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Expedition 33: replaces the texts of src/main that name Death Stranding (build.gradle.kts) -->
+<resources>
+    <string name="app_name">Expedition 33 PC</string>
+    <string name="title">Expedition 33</string>
+    <string name="boot_jit_title">Starting Expedition 33…</string>
+    <string name="status_no_data">Import your own GOG copy of the game to start. Instructions show how.</string>
+    <string name="imp_missing_files">This folder is not the game. Select the Expedition 33 installation folder (the one with the Sandfall folder inside).</string>
+    <string name="btn_import_steam">Import GOG version</string>
+    <string name="steam_import_msg">Choose the Expedition 33 folder you copied from your PC (the one with the Sandfall folder inside).\n\nIt will be copied to: %1$s (%2$.0f GB free, about 45 GB needed).\n\nNot copied it from your PC yet? Open Instructions.</string>
+    <string name="steam_import_again">The game is already installed (%1$s). Importing again only copies missing or changed files into the same place.\n\nChoose the Expedition 33 folder you copied from your PC (the one with the Sandfall folder inside).</string>
+    <string name="status_other_version">This is a different game version than the one tested, so it may not start.</string>
+    <string name="how_title">How to import the GOG version</string>
+    <string name="how_text">You need your own GOG copy of Clair Obscur: Expedition 33.\n\n1. On your PC, install the game with GOG Galaxy or its installer.\n\n2. Copy the whole game folder (about 45 GB) to a USB drive or SD card. Use exFAT: FAT32 cannot hold files this big.\n\n3. Connect it to this device, tap Import GOG version, then Choose folder, and pick the game folder.\n\nWithout a second copy: connect this device to your PC by USB and copy everything inside the game folder straight into:\n%1$s\n\nSaves on this device are in:\n%2$s\n\nThe game only runs with recompiled code, made on your PC from your own copy.</string>
+    <string name="help_text">Requires your own PC copy of Clair Obscur: Expedition 33 (GOG version; approx. 45 GB).\n\nImport target (%1$s, %2$.1f GB free):\n%3$s\n\nYou can also copy the PC folder directly via USB/SD card into any external app folder listed above or OBB folder:\n%4$s\n\nSaves:\n%5$s\n\nConfig:\n%6$s</string>
+</resources>

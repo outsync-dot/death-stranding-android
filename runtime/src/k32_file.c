@@ -241,7 +241,7 @@ static void settings_defaults(const char *path)
     w64_log("[lowmem] %s: texture_scale_big 0.5, curve_resolution 2.5, soundeffect_cache 64 MB, antialias 0", path);
 }
 
-#if defined(W64_GAME_DS)
+#if defined(W64_GAME_DS) && !defined(W64_GAME_E33)
 /* Death Stranding reads <game>/settings.cfg ("key" "value" lines). The game folder may be
  * read-only, so the game gets a copy in the user dir, and with W64_LOWMEM (default on Android)
  * the copy carries memory-saving values: a smaller streaming pool, lower LOD, smaller shadow
@@ -393,7 +393,7 @@ static const char *ds_settings_path(const char *path, char *buf, size_t cap)
 
 static uint64_t open_file(const char *path, uint32_t access, uint32_t disp, uint32_t flags)
 {
-#if defined(W64_GAME_DS)
+#if defined(W64_GAME_DS) && !defined(W64_GAME_E33)
     char ds_buf[1100];
     path = ds_settings_path(path, ds_buf, sizeof ds_buf);
     {
@@ -488,12 +488,14 @@ static void CreateFileA_(CPU *c)
     RET(open_file(p, AU(1), AU(4), AU(5)));
 }
 
+void w64_arena_writable(void *p, size_t n);     /* k32_sync.c */
 static void ReadFile_(CPU *c)
 {
     fobj_t *o = fobj(A(0));
     if (!o) { w64_set_last_error(ERROR_INVALID_HANDLE); RET(0); }
     uint64_t ov = A(4);
     ssize_t n;
+    w64_arena_writable(AP(1), AU(2));
     if (ov) {
         off_t off = (off_t)(rd32(ov + 16) | ((uint64_t)rd32(ov + 20) << 32));
         n = pread(o->fd, AP(1), AU(2), off);
@@ -1227,6 +1229,7 @@ static void NtReadFile_(CPU *c)
     uint64_t iosb = w64_arg(c, 4), buf = w64_arg(c, 5), off_ptr = w64_arg(c, 7);
     uint32_t len = (uint32_t)w64_arg(c, 6);
     if (!o) RET(0xC0000008u);
+    w64_arena_writable((void *)(uintptr_t)buf, len);
     ssize_t r = off_ptr ? pread(o->fd, (void *)(uintptr_t)buf, len, (off_t)rd64(off_ptr))
                         : read(o->fd, (void *)(uintptr_t)buf, len);
     if (r < 0) RET(0xC0000001u);

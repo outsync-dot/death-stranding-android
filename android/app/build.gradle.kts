@@ -2,6 +2,7 @@ plugins { id("com.android.application") }
 
 /* WD_PUBLIC=1: an APK that may be shared, without FSR 4 (AMD's licence is unclear) and the game's own icon */
 val isPublic = System.getenv("WD_PUBLIC") == "1"
+val isE33 = System.getenv("W64_GAME") == "e33"
 
 android {
     namespace = "ch.plum.wdrecomp"
@@ -9,17 +10,17 @@ android {
     ndkVersion = "27.3.13750724"
     buildToolsVersion = "35.0.0"
     defaultConfig {
-        val gameId = "ds"
-        applicationId = "ch.plum.dsrecomp"
+        val gameId = if (isE33) "e33" else "ds"
+        applicationId = if (isE33) "ch.plum.e33recomp" else "ch.plum.dsrecomp"
         buildConfigField("String", "GAME_ID", "\"$gameId\"")
-        manifestPlaceholders["appLabel"] = "Death Stranding"
+        manifestPlaceholders["appLabel"] = if (isE33) "Expedition 33" else "Death Stranding"
         /* DS: extract native libs so the bundled Turnip and adrenotools hooks exist as files
          * (vk_driver.cpp loads them from the library directory) */
         manifestPlaceholders["extractLibs"] = "true"
         minSdk = 29
         targetSdk = 35
-        versionCode = 45
-        versionName = "0.1.38"
+        versionCode = if (isE33) 1 else 46
+        versionName = if (isE33) "0.0.1" else "0.1.39"
         ndk { abiFilters += "arm64-v8a" }
         val isLazy = System.getenv("WD_LAZY_JIT") != "0"
         buildConfigField("boolean", "LAZY_JIT", isLazy.toString())
@@ -28,7 +29,8 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            if (isPublic) excludes += "**/libmlr_fsr4lite.so"
+            if (isPublic || isE33) excludes += "**/libmlr_fsr4lite.so"
+            if (isE33) excludes += listOf("**/libdsllc.so", "**/libllvm_aot.so", "**/libstub_*.so")
             /* Preserve patchelf-patched .dynstr PT_LOAD alignment on prebuilt Turnip;
              * AGP's llvm-strip shifts .dynstr offset and breaks dlopen on Android 15/16. */
             keepDebugSymbols += "**/libvulkan_turnip.so"
@@ -53,8 +55,9 @@ android {
             signingConfig = signingConfigs.getByName(if (ks != null) "own" else "debug")
         }
     }
-    if (!isPublic && file("src/gameicon/res/drawable-nodpi/ic_game.png").exists())
+    if (!isPublic && !isE33 && file("src/gameicon/res/drawable-nodpi/ic_game.png").exists())
         for (t in listOf("debug", "release")) sourceSets.getByName(t).res.srcDir("src/gameicon/res")
+    if (isE33) for (t in listOf("debug", "release")) sourceSets.getByName(t).res.srcDir("src/e33/res")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

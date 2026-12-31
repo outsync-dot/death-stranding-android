@@ -31,6 +31,22 @@ fn wr64(b: &mut [u8], off: usize, v: u64) {
     b[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+/// Expedition 33 (Unreal Engine 5.4, FD3D12FastAllocator::Destroy at the end of a frame): a 4 MB upload page that the GPU is done
+/// with was kept for 10 more frames, and only one page was freed per frame, so ~500 MB piled up while a level loads.
+/// Now every finished page beyond d3d12.FastAllocator.MinPagesToRetain is freed (the engine reuses pages by the same fence check).
+/// Only where all the old bytes are found; the hash of the image is taken before.
+fn patch_image(img: &mut [u8]) {
+    const P: [(usize, &[u8], &[u8]); 2] = [
+        (0x299_afe8, b"\x48\x8b\x43\x20\x48\x83\xc0\x0a\x49\x3b\xc1\x76\x10", b"\x48\x8b\x43\x20\x48\x83\xc0\x00\x49\x3b\xc1\x76\x10"),
+        (0x299_b038, b"\x48\x85\xc9\x74\x19\xb8\xff\xff\xff\xff\xf0\x0f\xc1\x41\x08\x83\xf8\x01\x75\x0a\x48\x8b\x01\xba\x01\x00\x00\x00\xff\x10\xba\x28\x00\x00\x00\x48\x8b\xcb\xe8\xcd\x60\x69\xfe",
+            b"\x48\x85\xc9\x74\x14\x83\xc8\xff\xf0\x0f\xc1\x41\x08\xff\xc8\x75\x08\x48\x8b\x01\x6a\x01\x5a\xff\x10\x6a\x28\x5a\x48\x8b\xcb\xe8\xd4\x60\x69\xfe\xe9\x27\xff\xff\xff\x90\x90"),
+    ];
+    if P.iter().all(|(at, old, _)| img.get(*at..*at + old.len()) == Some(*old)) {
+        for (at, _, new) in P { img[at..at + new.len()].copy_from_slice(new); }
+        eprintln!("[llvm-aot] upload pages are freed as soon as the GPU is done with them");
+    }
+}
+
 /// Map a Win64 PE32+ image identically to `runtime/src/modules.c::map_module()` and compute
 /// the exact `.text` SHA-256 prefix matching `w64_jit_init()`.
 fn map_pe64(path: &Path, target_base: u64) -> Result<(Vec<u8>, String, u64), String> {
@@ -118,26 +134,7 @@ fn map_pe64(path: &Path, target_base: u64) -> Result<(Vec<u8>, String, u64), Str
         }
     }
 
-    // Transparent SteamStub 3.1 OEP detection (matches runtime/src/modules.c:125-145).
-    let mut entry_va = if entry_rva != 0 { target_base + entry_rva } else { 0 };
-    if entry_rva >= 0xF0 && (entry_rva as usize) < img.len() {
-        let off0 = (entry_rva - 0xF0) as usize;
-        let w0 = rd32(&img, off0);
-        let mut key = w0 ^ 0xC0DE_C0DF;
-        let mut hdr = [0u8; 0xF0];
-        for off in (0..0xF0).step_by(4) {
-            let c = rd32(&img, off0 + off);
-            let d = c ^ key;
-            hdr[off..off + 4].copy_from_slice(&d.to_le_bytes());
-            key = c;
-        }
-        if rd32(&hdr, 0) == 0xC0DE_C0DF && rd32(&hdr, 4) == 0xC0DE_C0DF {
-            let oep_rva = rd32(&hdr, 0x20) as u64;
-            if oep_rva != 0 && (oep_rva as usize) < img.len() {
-                entry_va = target_base + oep_rva;
-            }
-        }
-    }
+    let entry_va = if entry_rva != 0 { target_base + entry_rva } else { 0 };
 
     let hash_slice = match hash_slice_range {
         Some((s, e)) => &img[s..e],
@@ -262,7 +259,8 @@ fn main() {
     }
     #[cfg(target_os = "android")]
     if resume { unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL); } }
-    let (img, sha, entry) = map_pe64(Path::new(&args[1]), base).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    let (mut img, sha, entry) = map_pe64(Path::new(&args[1]), base).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+    patch_image(&mut img);
     let pe = unsafe { MappedPe::from_memory(base, img.as_ptr(), img.len()) };
     let mut set: BTreeSet<u64> = pe.pdata.iter().map(|p| p.0).filter(|&lo| pe.contains_code(lo) && !pe.chain_root.contains_key(&lo)).collect();
     if entry != 0 && pe.contains_code(entry) { set.insert(entry); }
@@ -272,15 +270,36 @@ fn main() {
     // Functions without .pdata (leaves, and here a third of the game): call targets, and addresses taken by `lea` or
     // held in the relocation table when the code before them ends (padding).
     let begins = |va: u64| va == pe.code_lo || pe.contains_code(va - 1) && !set_covers(&pe, va) && pe.slice_from(va - 1, 1).is_some_and(|b| b[0] == 0xcc || pe.pdata.len() < 100);
+    // the same for `lea`, which may also name a table in the code: only right behind a `ret` or a tail jump
+    // or where a .pdata function ends (its switch tables are part of it).
+    let ends: std::collections::HashSet<u64> = pe.pdata.iter().map(|p| p.1).collect();
+    let packed = |va: u64| pe.contains_code(va) && !set_covers(&pe, va) && va >= pe.code_lo + 6 && pe.slice_from(va - 6, 6)
+        .is_some_and(|b| ends.contains(&va) || b[5] == 0xc3 || b[1] == 0xe9 && { let t = va.wrapping_add_signed(i32::from_le_bytes([b[2], b[3], b[4], b[5]]) as i64); pe.contains_code(t) } || b[0] == 0xff && b[1] == 0x25);
+    // Hand-written code (video, audio and crypto libraries) has other padding or none. What `lea` names there is code unless
+    // it starts like a switch table (two short distances) or does not decode. A constant taken for code is only never called.
+    let loose = |va: u64| pe.contains_code(va) && !set_covers(&pe, va) && pe.slice_from(va, 8).is_some_and(|b| {
+        let near = |k: usize| i32::from_le_bytes(b[k..k + 4].try_into().unwrap()).unsigned_abs() < 0x40000;
+        !(near(0) && near(4))
+    }) && decode_function_as(&pe, va, 0, Some(Whole { starts: &BTreeSet::new(), refs: &refs })).is_ok_and(|d| {
+        use iced_x86::{FlowControl as F, Mnemonic as M};
+        // every path comes to an end inside the code, and nothing on it is an instruction programs do not use
+        d.instructions.values().all(|i| {
+            let odd = matches!(i.mnemonic(), M::In | M::Out | M::Insb | M::Insd | M::Outsb | M::Outsd | M::Hlt | M::Cli | M::Sti | M::Iretd | M::Iretq | M::Retf | M::Int1 | M::Into | M::Fcom);
+            !odd && (matches!(i.flow_control(), F::Return | F::UnconditionalBranch | F::IndirectBranch | F::Exception | F::Interrupt)
+                || d.instructions.contains_key(&i.next_ip()))
+        })
+    });
     if only.is_empty() {
         let n0 = set.len();
         let mut todo: Vec<u64> = set.iter().copied().collect();
-        let first: Vec<u64> = reloc_targets(&img).into_iter().filter(|&v| begins(v)).collect();
+        // The relocation table holds whole addresses, so code it names that belongs to no .pdata function is one of its own,
+        // also with no padding before it: adjustor thunks and initializers sit back to back (2530 in Expedition 33).
+        let first: Vec<u64> = reloc_targets(&img).into_iter().filter(|&v| begins(v) || pe.contains_code(v) && !set_covers(&pe, v)).collect();
         for v in first { if set.insert(v) { todo.push(v); } }
         while !todo.is_empty() {
             let chunk = todo.len().div_ceil(jobs);
             let found: Vec<BTreeSet<u64>> = std::thread::scope(|s| {
-                let hs: Vec<_> = todo.chunks(chunk).map(|c| { let (pe, set, begins, refs) = (&pe, &set, &begins, &refs); s.spawn(move || {
+                let hs: Vec<_> = todo.chunks(chunk).map(|c| { let (pe, set, begins, packed, loose, refs) = (&pe, &set, &begins, &packed, &loose, &refs); s.spawn(move || {
                     use iced_x86::{FlowControl, Mnemonic, OpKind};
                     let mut o = BTreeSet::new();
                     for &va in c {
@@ -290,7 +309,7 @@ fn main() {
                                 let t = ins.near_branch_target();
                                 if d.instructions.contains_key(&t) { continue; }
                                 if ins.flow_control() == FlowControl::Call && pe.contains_code(t) && !set_covers(pe, t) || begins(t) { o.insert(t); }
-                            } else if ins.mnemonic() == Mnemonic::Lea && ins.is_ip_rel_memory_operand() && begins(ins.ip_rel_memory_address()) {
+                            } else if ins.mnemonic() == Mnemonic::Lea && ins.is_ip_rel_memory_operand() && (begins(ins.ip_rel_memory_address()) || packed(ins.ip_rel_memory_address()) || !d.instructions.contains_key(&ins.ip_rel_memory_address()) && !set.contains(&ins.ip_rel_memory_address()) && loose(ins.ip_rel_memory_address())) {
                                 o.insert(ins.ip_rel_memory_address());
                             }
                         }
@@ -302,6 +321,26 @@ fn main() {
             todo = found.into_iter().flatten().filter(|&v| set.insert(v)).collect();
         }
         eprintln!("[llvm-aot] functions with .pdata {n0}, without {}", set.len() - n0);
+    }
+    if std::env::var("LEAS").is_ok() {
+        // addresses in the code that some `lea` names and that nobody took for a function: they should all be tables
+        let mut odd: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut inside: std::collections::HashSet<u64> = Default::default();
+        for &va in &set {
+            let Ok(d) = decode_function_as(&pe, va, 0, Some(Whole { starts: &set, refs: &refs })) else { continue };
+            inside.extend(d.instructions.keys());
+            for i in d.instructions.values() {
+                if i.mnemonic() != iced_x86::Mnemonic::Lea || !i.is_ip_rel_memory_operand() { continue; }
+                let t = i.ip_rel_memory_address();
+                if pe.contains_code(t) && !set.contains(&t) { odd.entry(t).or_insert(i.ip()); }
+            }
+        }
+        for (t, at) in &odd {
+            let b: String = pe.slice_from(t - 6, 18).unwrap_or(&[]).iter().map(|x| format!("{x:02x}")).collect();
+            eprintln!("LEA {t:x} from {at:x} pdata={} code={} {} {}", set_covers(&pe, *t), inside.contains(t), &b[..b.len().min(12)], &b[b.len().min(12)..]);
+        }
+        eprintln!("[llvm-aot] unexplained lea targets {}", odd.len());
+        return;
     }
     let mut all: Vec<u64> = if only.is_empty() { set.into_iter().step_by(every).collect() } else { only };
     let starts: BTreeSet<u64> = all.iter().copied().collect();

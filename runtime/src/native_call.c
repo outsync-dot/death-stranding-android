@@ -125,9 +125,9 @@ static int d3d12_frame_hooks(CPU *c, uint64_t fn)
             uint64_t w = rd64(A(3) + 16), h = rd32(A(3) + 24);
             uint32_t depth = rd32(A(3) + 28) & 0xffff, fmt = rd32(A(3) + 32), rflags = rd32(A(3) + 48);
             uint64_t approx = dim == 1 ? w : w * h * 4;
-            if (approx >= (16ull << 20)) {
-                char buf[512]; int n = 0;
-                for (int i = 0, k = 0; i < 400 && k < 12; i++) {
+            if (approx >= (16ull << 20) || (dim == 1 && heap_type == 2 && w == 4194304 && getenv("W64_LOG_UPLOADS"))) {
+                char buf[1024]; int n = 0;
+                for (int i = 0, k = 0; i < 600 && k < 40; i++) {
                     uint64_t v = rd64(c->rsp + 8 * (uint64_t)i);
                     if (v >= 0x140001000ull && v < 0x150000000ull) n += snprintf(buf + n, sizeof buf - n, " %#llx", (unsigned long long)v), k++;
                 }

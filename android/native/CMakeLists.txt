@@ -31,6 +31,10 @@ if(W64_LAZY_JIT)
   target_compile_definitions(main PRIVATE W64_LAZY_JIT=1)
 endif()
 option(W64_GAME_DS "Target Death Stranding (Decima, D3D12)" ON)
+option(W64_GAME_E33 "Expedition 33, on top of W64_GAME_DS (its Direct3D 12 parts)" OFF)
+if(W64_GAME_E33)
+  target_compile_definitions(main PRIVATE W64_GAME_E33=1)
+endif()
 if(W64_GAME_DS)
   target_compile_definitions(main PRIVATE W64_GAME_DS=1)
   # Direct3D 12 through vkd3d-proton (static, built by tools/build_vkd3d.sh android)
@@ -70,7 +74,7 @@ endif()
 # FEX-Emu (FEXCore, MIT) as an alternative x86-64 translator, chosen at run time with W64_FEX=1.
 # Static libraries from the FEX tree (Source/Tools/DsBridge), built for android arm64 into FEX_LIB_DIR.
 set(FEX_LIB_DIR "${ROOT}/build/fex-android/lib" CACHE PATH "FEXCore + DsBridge static libraries")
-if(EXISTS "${FEX_LIB_DIR}/libDsBridge.a")
+if(EXISTS "${FEX_LIB_DIR}/libDsBridge.a" AND NOT W64_GAME_E33)   # Expedition 33 runs recompiled code only
   target_compile_definitions(main PRIVATE W64_FEX=1)
   set(F ${FEX_LIB_DIR})
   target_link_libraries(main PRIVATE -Wl,--start-group ${F}/libDsBridge.a ${F}/libFEXCore.a ${F}/libFEXCore_Base.a

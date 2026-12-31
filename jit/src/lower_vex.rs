@@ -86,11 +86,35 @@ pub(crate) fn vex_map() -> &'static HashMap<Code, (Code, VexShape)> {
         // vpermilps xmm, xmm/m128, imm8 is bit-identical to pshufd.
         // (vpermilpd is NOT: it uses one selector bit per 64-bit lane.)
         m.insert(Code::VEX_Vpermilps_xmm_xmmm128_imm8, (Code::Pshufd_xmm_xmmm128_imm8, VexShape::Same));
+        // vpblendd picks 32-bit elements exactly like blendps.
+        m.insert(Code::VEX_Vpblendd_xmm_xmm_xmmm128_imm8, (Code::Blendps_xmm_xmmm128_imm8, VexShape::ThreeOp));
         m
     })
 }
 
-/// 256-bit ops whose result is two independent 128-bit lanes with the same immediate.
+/// Immediate bits the low lane uses up, where the high lane has selector bits of its own (0 = same immediate for both).
+fn lane_imm_shift(m: Mnemonic) -> u32 {
+    use Mnemonic::*;
+    match m {
+        Vshufpd | Vblendpd => 2,
+        Vblendps | Vpblendd => 4,
+        _ => 0,
+    }
+}
+
+/// Forms without an SSE twin that `lower_vex_direct` takes.
+fn is_direct(ins: &Instruction) -> bool {
+    use Mnemonic::*;
+    let ymm = has_ymm_operand(ins);
+    match ins.mnemonic() {
+        Vmaskmovps | Vmaskmovpd | Vpmaskmovd | Vpmaskmovq | Vtestps | Vtestpd | Vpermilpd | Vbroadcastsd
+            | Vpbroadcastq | Vpermpd | Vpermq | Vpermps | Vpermd => true,
+        Vptest | Vmovmskps | Vmovmskpd | Vpmovmskb | Vcvtps2pd | Vcvtpd2ps | Vmovddup => ymm,
+        _ => false,
+    }
+}
+
+/// 256-bit ops whose result is two independent 128-bit lanes (immediate: see `lane_imm_shift`).
 fn is_lanewise_256(m: Mnemonic) -> bool {
     use Mnemonic::*;
     matches!(
@@ -111,6 +135,9 @@ fn is_lanewise_256(m: Mnemonic) -> bool {
             | Vpsrad | Vpsraw | Vpsrld | Vpsrlw | Vpsrlq | Vpslld | Vpsllw | Vpsllq
             | Vblendvps | Vblendvpd | Vpblendvb
             | Vmovntdq | Vmovntps | Vmovntpd | Vlddqu
+            | Vblendps | Vblendpd | Vpblendd | Vpcmpgtq | Vpsadbw | Vphaddw | Vphaddd
+            | Vpminub | Vpmaxub | Vpminsb | Vpmaxsb | Vpminuw | Vpmaxuw | Vpminsw | Vpmaxsw
+            | Vpminud | Vpmaxud | Vpminsd | Vpmaxsd
     )
 }
 
@@ -174,12 +201,6 @@ fn has_ymm_operand(ins: &Instruction) -> bool {
         || ((0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory) && ins.memory_size().size() == 32)
 }
 
-/// Legacy SSE compares only define predicates 0..7; VEX extends to 0..31.
-fn is_cmp_with_extended_predicate(ins: &Instruction) -> bool {
-    matches!(ins.mnemonic(), Mnemonic::Vcmpps | Mnemonic::Vcmppd | Mnemonic::Vcmpss | Mnemonic::Vcmpsd)
-        && ins.immediate8() > 7
-}
-
 /// Static coverage check for tooling (`isa_census --vex-gaps`): would `lower_vex` take this form?
 /// (It cannot tell whether the legacy SSE twin itself is lowered; that is checked at run time.)
 pub fn vex_form_covered(ins: &Instruction) -> bool {
@@ -187,6 +208,7 @@ pub fn vex_form_covered(ins: &Instruction) -> bool {
     let m = ins.mnemonic();
     if matches!(m, Vzeroupper | Vzeroall | Shrx | Shlx | Sarx | Andn | Bzhi | Bextr)
         || ins.code() == Code::VEX_Vpermilps_xmm_xmm_xmmm128
+        || is_direct(ins)
     {
         return true;
     }
@@ -203,9 +225,7 @@ pub fn vex_form_covered(ins: &Instruction) -> bool {
         }
         if is_lanewise_256(m) {
             if let Some(t) = vex256_twin(ins.code()) {
-                let mut l = *ins;
-                l.set_code(t);
-                return matches!(m, Vblendvps | Vblendvpd | Vpblendvb) || vex_map().contains_key(&t);
+                return matches!(m, Vblendvps | Vblendvpd | Vpblendvb) || t == Code::VEX_Vpermilps_xmm_xmm_xmmm128 || vex_map().contains_key(&t);
             }
         }
         return false;
@@ -213,7 +233,7 @@ pub fn vex_form_covered(ins: &Instruction) -> bool {
     if matches!(m, Vblendvps | Vblendvpd | Vpblendvb) || (m == Vbroadcastss && ins.op1_kind() == OpKind::Memory) {
         return true;
     }
-    !is_cmp_with_extended_predicate(ins) && vex_map().contains_key(&ins.code())
+    vex_map().contains_key(&ins.code())
 }
 
 impl<'a, 'b> Lowerer<'a, 'b> {
@@ -235,7 +255,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         if let Some(r) = self.lower_bmi(ins)? {
             return Ok(Some(r));
         }
-        let r = if has_ymm_operand(ins) { self.lower_vex256(ins, stop_pc)? } else { self.lower_vex128(ins, stop_pc)? };
+        let r = if is_direct(ins) {
+            self.lower_vex_direct(ins)?;
+            Some(false)
+        } else if has_ymm_operand(ins) { self.lower_vex256(ins, stop_pc)? } else { self.lower_vex128(ins, stop_pc)? };
         // VEX writes to an XMM register zero bits 255:128. Skip if the block already ended
         // (an inner fail-closed stop): nothing may follow a terminator.
         if r == Some(false) {
@@ -294,9 +317,6 @@ impl<'a, 'b> Lowerer<'a, 'b> {
             let r = self.b.ins().swizzle(src, idx);
             self.write_xmm(d, r);
             return Ok(Some(false));
-        }
-        if is_cmp_with_extended_predicate(ins) {
-            return Ok(None);
         }
         let Some(&(legacy, shape)) = vex_map().get(&ins.code()) else {
             return Ok(None);
@@ -457,6 +477,231 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         }
     }
 
+    /// Forms without an SSE twin (`is_direct`), 128 and 256 bits wide.
+    fn lower_vex_direct(&mut self, ins: &Instruction) -> Result<(), String> {
+        use Mnemonic::*;
+        let m = ins.mnemonic();
+        let vidx = |r: Register| ymm_index(r).or_else(|| xmm_index(r)).ok_or("vector operand");
+        match m {
+            Vmaskmovps | Vmaskmovpd | Vpmaskmovd | Vpmaskmovq => {
+                // An element whose mask sign bit is clear is not touched in memory at all (it may not be mapped).
+                let (n, ety, vty, bytes) = if matches!(m, Vmaskmovps | Vpmaskmovd) { (4u8, types::I32, types::I32X4, 4u32) } else { (2, types::I64, types::I64X2, 8) };
+                let store = ins.op0_kind() == OpKind::Memory;
+                let mi = vidx(ins.op1_register())?;
+                let vr = if store { ins.op2_register() } else { ins.op0_register() };
+                let v = vidx(vr)?;
+                let lanes = if vr.is_ymm() { 2usize } else { 1 };
+                let addr = self.effective_addr(ins);
+                let mut out = [self.zero_v128(), self.zero_v128()];
+                for h in 0..lanes {
+                    let mask = if h == 0 { self.read_xmm(mi, vty) } else { self.read_yhi(mi, vty) };
+                    let src = if h == 0 { self.read_xmm(v, vty) } else { self.read_yhi(v, vty) };
+                    let z = self.zero_v128();
+                    let mut acc = self.bitcast_v128(z, vty);
+                    for k in 0..n {
+                        let bit = self.b.ins().extractlane(mask, k);
+                        let on = self.b.ins().icmp_imm(IntCC::SignedLessThan, bit, 0);
+                        let a = self.b.ins().iadd_imm(addr, (h as i64) * 16 + (k as i64) * bytes as i64);
+                        let (take, done) = (self.b.create_block(), self.b.create_block());
+                        if store {
+                            self.b.ins().brif(on, take, &[], done, &[]);
+                            self.b.switch_to_block(take);
+                            self.b.seal_block(take);
+                            let e = self.b.ins().extractlane(src, k);
+                            let e = if bytes == 4 { self.b.ins().uextend(types::I64, e) } else { e };
+                            self.mem_store(a, e, bytes);
+                            self.b.ins().jump(done, &[]);
+                        } else {
+                            self.b.append_block_param(done, types::I64);
+                            let zero = self.b.ins().iconst(types::I64, 0);
+                            self.b.ins().brif(on, take, &[], done, &[zero.into()]);
+                            self.b.switch_to_block(take);
+                            self.b.seal_block(take);
+                            let e = self.mem_load(a, bytes);
+                            self.b.ins().jump(done, &[e.into()]);
+                        }
+                        self.b.switch_to_block(done);
+                        self.b.seal_block(done);
+                        if !store {
+                            let e = self.b.block_params(done)[0];
+                            let e = if bytes == 4 { self.b.ins().ireduce(ety, e) } else { e };
+                            acc = self.b.ins().insertlane(acc, e, k);
+                        }
+                    }
+                    out[h] = self.bitcast_v128(acc, types::I8X16);
+                }
+                if !store {
+                    self.write_xmm(v, out[0]);
+                    if lanes == 2 { self.write_yhi(v, out[1]); }
+                }
+            }
+            Vptest | Vtestps | Vtestpd => {
+                // ZF = no common bit, CF = no bit of src2 outside src1; vtestps/pd look at the sign bits only.
+                let a = vidx(ins.op0_register())?;
+                let wide = ins.op0_register().is_ymm();
+                let alo = self.read_xmm(a, types::I8X16);
+                let ahi = if wide { self.read_yhi(a, types::I8X16) } else { alo };
+                let (blo, bhi) = if wide { self.load_ymm_operand(ins, 1)? } else {
+                    let v = self.load_xmm_v128(ins, 1, types::I8X16);
+                    (v, v)
+                };
+                let (mut and, mut anc) = (self.zero_v128(), self.zero_v128());
+                for (x, y) in [(alo, blo), (ahi, bhi)].into_iter().take(if wide { 2 } else { 1 }) {
+                    let t = self.b.ins().band(x, y);
+                    and = self.b.ins().bor(and, t);
+                    let nx = self.b.ins().bnot(x);
+                    let t = self.b.ins().band(nx, y);
+                    anc = self.b.ins().bor(anc, t);
+                }
+                let sign: i64 = match m { Vtestps => 0x8000_0000_8000_0000u64 as i64, Vtestpd => i64::MIN, _ => -1 };
+                let mut none = [None, None];
+                for (i, v) in [and, anc].into_iter().enumerate() {
+                    let q = self.bitcast_v128(v, types::I64X2);
+                    let q0 = self.b.ins().extractlane(q, 0);
+                    let q1 = self.b.ins().extractlane(q, 1);
+                    let o = self.b.ins().bor(q0, q1);
+                    let k = self.b.ins().iconst(types::I64, sign);
+                    let o = self.b.ins().band(o, k);
+                    none[i] = Some(self.b.ins().icmp_imm(IntCC::Equal, o, 0));
+                }
+                let z8 = self.b.ins().iconst(types::I8, 0);
+                self.b.def_var(self.zf, none[0].unwrap());
+                self.b.def_var(self.cf, none[1].unwrap());
+                self.b.def_var(self.of, z8);
+                self.b.def_var(self.sf, z8);
+                self.b.def_var(self.pf, z8);
+                self.b.def_var(self.af, z8);
+            }
+            Vmovmskps | Vmovmskpd | Vpmovmskb => {
+                let s = vidx(ins.op1_register())?;
+                let (vty, n) = match m { Vmovmskps => (types::I32X4, 4), Vmovmskpd => (types::I64X2, 2), _ => (types::I8X16, 16) };
+                let lo = self.read_xmm(s, vty);
+                let hi = self.read_yhi(s, vty);
+                let lo = self.b.ins().vhigh_bits(types::I32, lo);
+                let hi = self.b.ins().vhigh_bits(types::I32, hi);
+                let hi = self.b.ins().ishl_imm(hi, n);
+                let r = self.b.ins().bor(lo, hi);
+                let r = self.b.ins().uextend(types::I64, r);
+                let w = self.op_size(ins, 0);
+                self.write_op(ins, 0, r, w);
+            }
+            Vpermilpd => {
+                let d = vidx(ins.op0_register())?;
+                let wide = ins.op0_register().is_ymm();
+                if ins.op_count() == 3 && ins.op2_kind() == OpKind::Immediate8 {
+                    let imm = ins.immediate8();
+                    let (lo, hi) = if wide { self.load_ymm_operand(ins, 1)? } else {
+                        let v = self.load_xmm_v128(ins, 1, types::I8X16);
+                        (v, v)
+                    };
+                    let rl = self.shuffle_i64x2(lo, lo, [imm & 1, (imm >> 1) & 1]);
+                    if wide {
+                        let rh = self.shuffle_i64x2(hi, hi, [(imm >> 2) & 1, (imm >> 3) & 1]);
+                        self.write_yhi(d, rh);
+                    }
+                    self.write_xmm(d, rl);
+                } else {
+                    // selector: bit 1 of each quadword
+                    let s = vidx(ins.op1_register())?;
+                    let slo = self.read_xmm(s, types::I8X16);
+                    let shi = if wide { self.read_yhi(s, types::I8X16) } else { slo };
+                    let (clo, chi) = if wide { self.load_ymm_operand(ins, 2)? } else {
+                        let v = self.load_xmm_v128(ins, 2, types::I8X16);
+                        (v, v)
+                    };
+                    let mut out = [slo, shi];
+                    for (h, (v, c)) in [(slo, clo), (shi, chi)].into_iter().enumerate().take(if wide { 2 } else { 1 }) {
+                        let l0 = self.shuffle_i64x2(v, v, [0, 0]);
+                        let l1 = self.shuffle_i64x2(v, v, [1, 1]);
+                        let c = self.bitcast_v128(c, types::I64X2);
+                        let sh = self.b.ins().iconst(types::I32, 62);
+                        let c = self.b.ins().ishl(c, sh);
+                        let sh = self.b.ins().iconst(types::I32, 63);
+                        let mask = self.b.ins().sshr(c, sh);
+                        let mask = self.bitcast_v128(mask, types::I8X16);
+                        out[h] = self.b.ins().bitselect(mask, l1, l0);
+                    }
+                    self.write_xmm(d, out[0]);
+                    if wide { self.write_yhi(d, out[1]); }
+                }
+            }
+            Vbroadcastsd | Vpbroadcastq => {
+                let d = vidx(ins.op0_register())?;
+                let s = self.load_scalar_f64(ins, 1);
+                let v = self.b.ins().splat(types::F64X2, s);
+                self.write_xmm(d, v);
+                if ins.op0_register().is_ymm() { self.write_yhi(d, v); }
+            }
+            Vpermpd | Vpermq => {
+                let d = vidx(ins.op0_register())?;
+                let (lo, hi) = self.load_ymm_operand(ins, 1)?;
+                let imm = ins.immediate8();
+                let s = |k: u8| (imm >> (2 * k)) & 3;
+                let rl = self.shuffle_i64x2(lo, hi, [s(0), s(1)]);
+                let rh = self.shuffle_i64x2(lo, hi, [s(2), s(3)]);
+                self.write_ymm(d, rl, rh);
+            }
+            Vpermps | Vpermd => {
+                // dst.u32[i] := src.u32[idx.u32[i] & 7]; swizzle gives 0 for byte indices past 15.
+                let d = vidx(ins.op0_register())?;
+                let ci = vidx(ins.op1_register())?;
+                let (clo, chi) = self.read_ymm(ci);
+                let (lo, hi) = self.load_ymm_operand(ins, 2)?;
+                let mut out = [lo, hi];
+                for (h, c) in [clo, chi].into_iter().enumerate() {
+                    let c = self.bitcast_v128(c, types::I32X4);
+                    let k = |s: &mut Self, x: i64| { let v = s.b.ins().iconst(types::I32, x); s.b.ins().splat(types::I32X4, v) };
+                    let (seven, mul, base) = (k(self, 7), k(self, 0x0404_0404), k(self, 0x0302_0100));
+                    let sel = self.b.ins().band(c, seven);
+                    let sel = self.b.ins().imul(sel, mul);
+                    let idx = self.b.ins().iadd(sel, base);
+                    let idx = self.bitcast_v128(idx, types::I8X16);
+                    let sixteen = self.b.ins().iconst(types::I8, 16);
+                    let sixteen = self.b.ins().splat(types::I8X16, sixteen);
+                    let idx2 = self.b.ins().isub(idx, sixteen);
+                    let a = self.b.ins().swizzle(lo, idx);
+                    let b = self.b.ins().swizzle(hi, idx2);
+                    out[h] = self.b.ins().bor(a, b);
+                }
+                self.write_ymm(d, out[0], out[1]);
+            }
+            Vmovddup => {
+                let d = vidx(ins.op0_register())?;
+                let (lo, hi) = self.load_ymm_operand(ins, 1)?;
+                let rl = self.shuffle_i64x2(lo, lo, [0, 0]);
+                let rh = self.shuffle_i64x2(hi, hi, [0, 0]);
+                self.write_ymm(d, rl, rh);
+            }
+            Vcvtps2pd => {
+                let d = vidx(ins.op0_register())?;
+                let v = self.load_xmm_v128(ins, 1, types::F32X4);
+                let f: [Value; 4] = core::array::from_fn(|k| {
+                    let x = self.b.ins().extractlane(v, k as u8);
+                    self.b.ins().fpromote(types::F64, x)
+                });
+                self.write_xmm_lanes(d, types::F64X2, &f[..2]);
+                let h = self.b.ins().scalar_to_vector(types::F64X2, f[2]);
+                let h = self.b.ins().insertlane(h, f[3], 1);
+                self.write_yhi(d, h);
+            }
+            Vcvtpd2ps => {
+                let d = vidx(ins.op0_register())?;
+                let (lo, hi) = self.load_ymm_operand(ins, 1)?;
+                let mut f = Vec::new();
+                for v in [lo, hi] {
+                    let v = self.bitcast_v128(v, types::F64X2);
+                    for k in 0..2u8 {
+                        let x = self.b.ins().extractlane(v, k);
+                        f.push(self.b.ins().fdemote(types::F32, x));
+                    }
+                }
+                self.write_xmm_lanes(d, types::F32X4, &f);
+            }
+            _ => return Err(format!("lower_vex_direct: {m:?}")),
+        }
+        Ok(())
+    }
+
     fn lower_vex256(&mut self, ins: &Instruction, stop_pc: u64) -> Result<Option<bool>, String> {
         let m = ins.mnemonic();
         match m {
@@ -601,6 +846,10 @@ impl<'a, 'b> Lowerer<'a, 'b> {
         // High lane: same op on the upper halves, memory operand 16 bytes further on.
         if (0..l.op_count()).any(|i| l.op_kind(i) == OpKind::Memory) {
             l.set_memory_displacement64(l.memory_displacement64().wrapping_add(16));
+        }
+        let sh = lane_imm_shift(m);
+        if sh != 0 {
+            l.set_immediate8(ins.immediate8() >> sh);
         }
         std::mem::swap(&mut self.xmms, &mut self.ymm_hi);
         let r = self.lower_vex128(&l, stop_pc);

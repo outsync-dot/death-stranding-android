@@ -121,33 +121,6 @@ static int map_module(w64_module_t *m, const char *gamedir)
     m->base = base;
     m->size = soi;
     m->entry = entry ? base + entry : 0;
-    /* Transparent in-memory SteamStub 3.1 x64 OEP restore (never modifies disk file). */
-    if (m->entry >= base + 0xF0 && m->entry < base + soi) {
-        const uint8_t *raw = (const uint8_t *)(uintptr_t)(m->entry - 0xF0);
-        uint32_t w0; memcpy(&w0, raw, 4);
-        uint32_t key = w0 ^ 0xC0DEC0DFu;
-        uint8_t hdr[0xF0];
-        for (size_t off = 0; off < 0xF0; off += 4) {
-            uint32_t c; memcpy(&c, raw + off, 4);
-            uint32_t d = c ^ key;
-            memcpy(hdr + off, &d, 4);
-            key = c;
-        }
-        uint32_t s0, s1; memcpy(&s0, hdr, 4); memcpy(&s1, hdr + 4, 4);
-        if (s0 == 0xC0DEC0DFu && s1 == 0xC0DEC0DFu) {
-            uint32_t oep_rva, appid;
-            uint64_t code_sz;
-            memcpy(&oep_rva, hdr + 0x20, 4);
-            memcpy(&appid, hdr + 0x38, 4);
-            memcpy(&code_sz, hdr + 0x50, 8);
-            if (code_sz == 0 && oep_rva && oep_rva < soi) {
-                w64_log("[mod] %s: SteamStub 3.1 (AppID %u, unencrypted) OEP %#llx -> %#llx",
-                        m->spec->name, appid, (unsigned long long)m->entry,
-                        (unsigned long long)(base + oep_rva));
-                m->entry = base + oep_rva;
-            }
-        }
-    }
     m->is_dll = (u16(base + pe + 22) & 0x2000) != 0;
     m->exp_rva = u32(optva + 112 + 0 * 8); m->exp_size = u32(optva + 112 + 0 * 8 + 4);
     m->pdata_rva = u32(optva + 112 + 3 * 8); m->pdata_size = u32(optva + 112 + 3 * 8 + 4);

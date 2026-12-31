@@ -103,7 +103,7 @@ if [ ! -f "$SRC/PREPARE_SHA256" ] || [ "$(cat "$SRC/PREPARE_SHA256")" != "$(sha2
   python3 gfx/dxvk/shaders.py "$SRC"
 fi
 
-if [ "${W64_GAME:-ds}" = "ds" ]; then
+if [ "${W64_GAME:-ds}" = "ds" ] || [ "$W64_GAME" = "e33" ]; then
   echo "== 3b/7 vkd3d-proton (Direct3D 12) for Android"
   sh tools/build_vkd3d.sh android
 fi
@@ -136,12 +136,14 @@ fi
 export WD_LAZY_JIT=1
 echo "sdk.dir=$SDK" > android/local.properties
 (cd android && sh ./gradlew -q --no-daemon assembleRelease)
-VER=$(grep -o 'versionName = "[^"]*"' android/app/build.gradle.kts | cut -d'"' -f2)
+VER=$(sed -n 's/.*versionName = .*"\([^"]*\)"$/\1/p' android/app/build.gradle.kts)
 mkdir -p out
 RAW="android/app/build/outputs/apk/release/app-release.apk"
 ALIGNED="$ROOT/work/wd-aligned.apk"
 if [ "$MODE" = "aot" ]; then
   OUT="out/DeathStranding-Android-AOT-$VER.apk"
+elif [ "$W64_GAME" = e33 ]; then
+  OUT="out/Expedition33-Android-$(sed -n 's/.*versionName = if (isE33) "\([^"]*\)".*/\1/p' android/app/build.gradle.kts).apk"
 elif [ "$WD_PUBLIC" = 1 ]; then
   OUT="out/DeathStranding-Android-Public-$VER.apk"
   if unzip -l "$RAW" | grep -iE "fsr4|assets/aot|\.png$"; then echo "ERROR: these must not be in a public APK"; exit 1; fi

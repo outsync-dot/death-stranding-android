@@ -1,7 +1,7 @@
 //! PE64 `.pdata` unwind-range parser & `iced-x86` CFG function decoder.
 //! Operates directly on the user's mapped PE image in RAM (zero game bytes in repo).
 
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, Register};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug)]
@@ -304,9 +304,16 @@ fn slot_call(ins: &Instruction) -> Option<Instruction> {
 fn guarded_call(pe: &MappedPe, ins: &Instruction) -> Option<Instruction> {
     use iced_x86::Code;
     let code: &[u8] = match ins.code() { Code::Call_rm64 => &[0xff, 0xd0], Code::Jmp_rm64 => &[0xff, 0xe0], _ => return None };
-    if ins.op0_kind() != OpKind::Memory || !ins.is_ip_rel_memory_operand() { return None; }
+    // The C++ runtime's array helpers load the pointer first: `mov rdx, [__guard_dispatch_icall_fptr]; call rdx`.
+    let load = if ins.op0_kind() == OpKind::Register && ins.op0_register() != Register::RAX {
+        let at = ins.ip().checked_sub(7)?;
+        let m = Decoder::with_ip(64, pe.slice_from(at, 7)?, at, DecoderOptions::NONE).decode();
+        if m.code() != Code::Mov_r64_rm64 || m.len() != 7 || m.op0_register() != ins.op0_register() { return None; }
+        m
+    } else { *ins };
+    if !(0..load.op_count()).any(|k| load.op_kind(k) == OpKind::Memory) || !load.is_ip_rel_memory_operand() { return None; }
     // (the XFG variant's stub is `jmp [__guard_dispatch_icall_fptr]`)
-    let mut slot = ins.ip_rel_memory_address();
+    let mut slot = load.ip_rel_memory_address();
     for hop in 0.. {
         if hop == 3 || !pe.ro_ranges.iter().any(|&(lo, hi)| slot >= lo && slot + 8 <= hi) { return None; }
         let stub = u64::from_le_bytes(pe.slice_from(slot, 8)?.try_into().ok()?);

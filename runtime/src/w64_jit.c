@@ -254,6 +254,7 @@ static int32_t se_dispatch_bridge(SeCpu *sc, uint64_t target)
     CPU *c = (CPU *)sc->execution_context;
     if (!c) c = w64_cpu();
     sync_se_to_w64(c, sc);
+    if (__builtin_expect(target - w64_image_base < 0x1000, 0)) w64_fatal(c, "call to %#llx, inside the exe header", (unsigned long long)target);   /* used to recurse until the stack ran out */
     dispatch(c, target);
     sync_w64_to_se(sc, c);
     sc->rip = ret_addr;
@@ -790,6 +791,7 @@ int w64_jit_is_fex(void)
  * from the app's own folder, so they are copied there when they changed. Anything they do not hold is translated by the
  * Cranelift JIT ("[jit] compiled count=" in stderr.log). */
 extern int32_t w64_jit_load_aot(const char *path);
+extern void w64_jit_native_only(void);
 static int recomp_load(const char *priv, const char *userdir, const char *lib, const char *what)
 {
     char src[1200], dst[1200], tmp[1216];
@@ -854,6 +856,12 @@ int w64_jit_setup(const char *userdir)
             recomp_load(rc, userdir, lib, g_mods[i].spec->name);
         }
     }
+#if defined(W64_GAME_E33) && defined(__ANDROID__)
+    /* no translation while the game runs: a gap in the recompiled code stops it with a message */
+    if (!rc) { w64_log("[recomp] this app needs the recompiled code"); return -1; }
+    w64_jit_native_only();
+    w64_log("[recomp] recompiled code only, the JIT is off");
+#endif
     g_se_kind = calloc(W64_SENT_SLOTS, 1);
     uint64_t comp = 0, cached = 0;
     w64_jit_stats(&comp, &cached);

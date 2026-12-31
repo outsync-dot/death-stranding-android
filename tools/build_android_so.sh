@@ -11,6 +11,7 @@ GAME_ID=${W64_GAME:-ds}
 GAMEDEF=""
 BD=$ROOT/build/android-lazy
 if [ "$GAME_ID" = "ds" ]; then GAMEDEF="-DW64_GAME_DS=ON"; BD=$ROOT/build/android-lazy-ds; fi
+if [ "$GAME_ID" = "e33" ]; then GAMEDEF="-DW64_GAME_DS=ON -DW64_GAME_E33=ON"; BD=$ROOT/build/android-lazy-e33; fi
 mkdir -p "$BD"
 $CMAKE -S "$ROOT/android/native" -B "$BD" -G Ninja -DCMAKE_MAKE_PROGRAM="$NINJA" \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
@@ -34,7 +35,10 @@ if [ -d "$BD/adrenotools" ]; then
   done
 fi
 if [ -f "$ROOT/third_party/turnip/libvulkan_turnip.so" ]; then
-  cp "$ROOT/third_party/turnip/libvulkan_turnip.so" "$J/libvulkan_turnip.so"
+  T="$ROOT/third_party/turnip/libvulkan_turnip.so"
+  # Expedition 33: Unreal wants 64-bit image atomics for Direct3D 12, Turnip has them on Adreno 740 since after 26.0 (own Mesa 26.3.3 build)
+  if [ "$W64_GAME" = e33 ] && [ -f "$ROOT/third_party/turnip/libvulkan_turnip_e33.so" ]; then T="$ROOT/third_party/turnip/libvulkan_turnip_e33.so"; fi
+  cp "$T" "$J/libvulkan_turnip.so"
 fi
 # Frame generation (vkd3d swapchain.c dlopen()s it): Bloodframe, MIT, github.com/ducvd89/bloodframe,
 # built with its build-android.sh. It links the NDK's shared libc++.

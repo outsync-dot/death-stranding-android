@@ -8,9 +8,12 @@ Code recompiled from your copy, the app icon (taken from `ds.exe`) and APKs cont
 
 ## Download
 An early test version is under [Releases](https://github.com/outsync-dot/death-stranding-android/releases) (`DeathStranding-Android-Public-<version>.apk`).
-Tested on a Retroid Pocket 6 (Snapdragon 8 Gen 2, 8 GB RAM, Android 13). On a Galaxy Z Fold8 (Adreno 840, Android 17) the game starts
-with a Turnip driver, but it has not been played there yet. Other devices are untested. You need your own Steam copy, and about
+Tested on a Retroid Pocket 6 (Snapdragon 8 Gen 2, 8 GB RAM, Android 13). On a Galaxy Z Fold8 (Adreno 840, Android 17) it has only
+been tried briefly, with our own driver. Other devices are untested. You need your own Steam copy, and about
 80 GB of free space for it. The app contains no game files. For non-commercial use only, because of MAKO FG's licence.
+
+**Optional driver:** `DS-Turnip-26.3.3-1.zip` in the same release is our own build of Mesa's Turnip for Adreno 740 and 840 (Android 13 or newer).
+In the app, open **Settings > Vulkan driver** and import the file. What it changes: [gfx/turnip](gfx/turnip/README.md).
 
 ## Report a problem
 Both are under **Settings > Advanced**:

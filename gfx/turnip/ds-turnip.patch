@@ -1,0 +1,632 @@
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1589,6 +1589,9 @@
+ 
+ add_gpus([
+         GPUId(chip_id=0xffff44050A31, name="Adreno (TM) 840"),
++        # DS build: other revisions of the same chip
++        GPUId(chip_id=0xffff44050A30, name="Adreno (TM) 840"),
++        GPUId(chip_id=0xffff44050A32, name="Adreno (TM) 840"),
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2,
+@@ -1609,6 +1612,9 @@
+ # 2 slice configuration of a840
+ add_gpus([
+         GPUId(chip_id=0xffff44050A21, name="Adreno (TM) 840"),
++        # DS build: other revisions of the same chip
++        GPUId(chip_id=0xffff44050A20, name="Adreno (TM) 840"),
++        GPUId(chip_id=0xffff44050A22, name="Adreno (TM) 840"),
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+         [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2,
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -192,6 +192,23 @@
+  * Thus, the performance impact of doubling threadsize is quite complicated, and
+  * we use heuristics when the choice is available to us.
+  */
++static unsigned
++ds_wave_div(bool fragment)
++{
++   /* DS build: racy init is fine, every thread computes the same values. */
++   static int div[2] = {-1, -1};
++   if (div[1] < 0) {
++      unsigned c = 4, f = 4;
++      const char *s = getenv("DS_WAVE");
++      if (s && sscanf(s, "%u,%u", &c, &f) != 2)
++         c = f = 4;
++      div[0] = MIN2(c, 96);
++      __sync_synchronize();
++      div[1] = MIN2(f, 96);
++   }
++   return div[fragment];
++}
++
+ bool
+ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
+ {
+@@ -234,7 +251,8 @@
+          /* Check that doubling the threadsize wouldn't exceed the regfile size */
+          return regs_count * 2 <= compiler->reg_size_vec4;
+       } else {
+-         return regs_count * 2 <= compiler->reg_size_vec4 / 4;
++         unsigned div = ds_wave_div(v->type == MESA_SHADER_FRAGMENT);
++         return div && regs_count * 2 <= compiler->reg_size_vec4 / div;
+       }
+    }
+ 
+@@ -1678,6 +1696,17 @@
+    return flags;
+ }
+ 
++static bool
++ds_dp_const(unsigned gen)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("DS_DPC");
++      on = e ? *e != '0' : gen < 8; /* measured on gen 7 only */
++   }
++   return on;
++}
++
+ bool
+ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
+ {
+@@ -1860,8 +1889,11 @@
+             valid_flags = IR3_REG_CONST;
+          break;
+       }
+-      case OPC_DP2ACC:
+       case OPC_DP4ACC:
++         if (n == 0 && ds_dp_const(instr->block->shader->compiler->gen))
++            valid_flags |= IR3_REG_CONST;
++         break;
++      case OPC_DP2ACC:
+          break;
+       default:
+          valid_flags |= IR3_REG_CONST;
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -102,6 +102,12 @@
+     */
+    int sy_index, first_outstanding_sy_index;
+    int ss_index, first_outstanding_ss_index;
++
++   /* Approximate number of live (scalar) values in the current block, and the
++    * limit above which reducing pressure beats hiding latency.
++    */
++   int live, live_limit;
++   bool pressure;
+ };
+ 
+ struct ir3_sched_node {
+@@ -246,6 +252,8 @@
+    }
+ }
+ 
++static int live_effect(struct ir3_instruction *instr);
++
+ static void
+ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ {
+@@ -303,6 +311,7 @@
+       }
+    }
+ 
++   ctx->live = MAX2(ctx->live + live_effect(instr), 0);
+    instr->flags |= IR3_INSTR_MARK;
+ 
+    di(instr, "schedule");
+@@ -649,6 +658,9 @@
+ static bool
+ should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+ {
++   if (ctx->pressure)
++      return false;
++
+    if (ctx->ss_delay) {
+       if (sched_check_src_cond(instr, is_outstanding_ss, ctx))
+          return true;
+@@ -833,7 +845,7 @@
+       unsigned d = node_delay(ctx, n);
+ 
+       enum choose_instr_inc_rank rank;
+-      if (d == 0)
++      if (d == 0 || ctx->pressure)
+          rank = INC_DISTANCE_READY;
+       else
+          rank = INC_DISTANCE;
+@@ -915,6 +927,8 @@
+ 
+    dump_state(ctx);
+ 
++   ctx->pressure = ctx->live > ctx->live_limit;
++
+    chosen = choose_instr_prio(ctx, notes);
+    if (chosen)
+       return chosen->instr;
+@@ -1176,6 +1190,7 @@
+    ctx->ss_delay = 0;
+    ctx->sy_index = ctx->first_outstanding_sy_index = 0;
+    ctx->ss_index = ctx->first_outstanding_ss_index = 0;
++   ctx->live = 0;
+ 
+    /* The terminator has to stay at the end. Instead of trying to set up
+     * dependencies to achieve this, it's easier to just remove it now and add it
+@@ -1287,6 +1302,8 @@
+ ir3_sched(struct ir3 *ir)
+ {
+    struct ir3_sched_ctx *ctx = rzalloc(NULL, struct ir3_sched_ctx);
++   const char *ds_press = getenv("DS_PRESS");
++   ctx->live_limit = ds_press ? atoi(ds_press) : 144;
+ 
+    ctx->compiler = ir->compiler;
+ 
+--- /dev/null
++++ b/src/freedreno/vulkan/ds_merge.h
+@@ -0,0 +1,176 @@
++/* Runs several tiny workgroups (2/4/8 x 1 x 1) as one 64-thread workgroup. Only for direct dispatches; the caller
++ * gives the exact thread count, so the last group may be partial. Returns false and leaves the shader alone if
++ * anything is not provably the same. Result order between workgroups is undefined in the API already. */
++#pragma once
++#include "nir.h"
++#include "nir_builder.h"
++
++static inline bool
++ds_merge_allowed(nir_intrinsic_instr *in, nir_function_impl *impl)
++{
++   switch (in->intrinsic) {
++   case nir_intrinsic_barrier:
++      /* every merged group must reach it: top level only */
++      return in->instr.block->cf_node.parent == &impl->cf_node;
++   case nir_intrinsic_load_local_invocation_id:
++   case nir_intrinsic_load_local_invocation_index:
++   case nir_intrinsic_load_workgroup_id:
++   case nir_intrinsic_load_base_workgroup_id:
++   case nir_intrinsic_load_shared:
++   case nir_intrinsic_store_shared:
++   case nir_intrinsic_shared_atomic:
++   case nir_intrinsic_shared_atomic_swap:
++   case nir_intrinsic_load_ssbo:
++   case nir_intrinsic_store_ssbo:
++   case nir_intrinsic_ssbo_atomic:
++   case nir_intrinsic_ssbo_atomic_swap:
++   case nir_intrinsic_get_ssbo_size:
++   case nir_intrinsic_load_ubo:
++   case nir_intrinsic_load_const_ir3:
++   case nir_intrinsic_load_push_constant:
++   case nir_intrinsic_bindless_resource_ir3:
++      return true;
++   default:
++      return false;
++   }
++}
++
++static inline bool
++ds_merge_groups(nir_shader *nir)
++{
++   const unsigned local = nir->info.workgroup_size[0];
++   if (nir->info.stage != MESA_SHADER_COMPUTE || nir->info.workgroup_size_variable ||
++       (local != 2 && local != 4 && local != 8) ||
++       nir->info.workgroup_size[1] != 1 || nir->info.workgroup_size[2] != 1)
++      return false;
++   const unsigned n = 64 / local;
++   const unsigned stride = ALIGN_POT(nir->info.shared_size, 16);
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   if (stride * n > 16384)
++      return false;
++   nir_foreach_function_impl(other, nir) {
++      if (other != impl)
++         return false;
++   }
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_call)
++            return false;
++         if (instr->type == nir_instr_type_tex) {
++            /* fixed detail level only: nothing may depend on neighbouring threads */
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            if (tex->op != nir_texop_txl && tex->op != nir_texop_txf && tex->op != nir_texop_txs)
++               return false;
++            for (unsigned i = 0; i < tex->num_srcs; i++) {
++               if (tex->src[i].src_type == nir_tex_src_texture_deref || tex->src[i].src_type == nir_tex_src_sampler_deref)
++                  return false;
++            }
++         }
++         if (instr->type == nir_instr_type_jump && nir_instr_as_jump(instr)->type != nir_jump_break &&
++             nir_instr_as_jump(instr)->type != nir_jump_continue)
++            return false;
++         if (instr->type == nir_instr_type_intrinsic && !ds_merge_allowed(nir_instr_as_intrinsic(instr), impl))
++            return false;
++      }
++   }
++
++   nir_shader *t = nir_shader_clone(NULL, nir);
++   impl = nir_shader_get_entrypoint(t);
++   nir_builder bld = nir_builder_at(nir_before_impl(impl)), *b = &bld;
++   nir_def *lid = nir_load_local_invocation_id(b);
++   nir_def *lx = nir_channel(b, lid, 0);
++   nir_def *sub = nir_iand_imm(b, lx, local - 1);
++   nir_def *grp = nir_ushr_imm(b, lx, util_logbase2(local));
++   nir_def *soff = nir_imul_imm(b, grp, stride);
++
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr_safe(instr, block) {
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++         if (&in->def == lid)
++            continue;
++         b->cursor = nir_after_instr(instr);
++         switch (in->intrinsic) {
++         case nir_intrinsic_load_local_invocation_id:
++            nir_def_replace(&in->def, nir_vec3(b, sub, nir_imm_int(b, 0), nir_imm_int(b, 0)));
++            break;
++         case nir_intrinsic_load_local_invocation_index:
++            nir_def_replace(&in->def, sub);
++            break;
++         case nir_intrinsic_load_workgroup_id: {
++            nir_def *x = nir_iadd(b, nir_imul_imm(b, nir_channel(b, &in->def, 0), n), grp);
++            nir_def *y = nir_channel(b, &in->def, 1), *z = nir_channel(b, &in->def, 2);
++            nir_def *v = nir_vec3(b, x, y, z);
++            /* the three channel reads above keep the original value */
++            nir_foreach_use_including_if_safe(use, &in->def) {
++               if (!nir_src_is_if(use)) {
++                  nir_instr *ui = nir_src_use_instr(use);
++                  if (ui == nir_def_instr(y) || ui == nir_def_instr(z))
++                     continue;
++                  bool own = false;
++                  for (nir_instr *k = nir_instr_next(instr); k && k != nir_def_instr(v); k = nir_instr_next(k))
++                     own |= k == ui;
++                  if (own)
++                     continue;
++               }
++               nir_src_rewrite(use, v);
++            }
++            break;
++         }
++         case nir_intrinsic_load_shared:
++         case nir_intrinsic_store_shared:
++         case nir_intrinsic_shared_atomic:
++         case nir_intrinsic_shared_atomic_swap: {
++            nir_src *off = nir_get_io_offset_src(in);
++            b->cursor = nir_before_instr(instr);
++            nir_src_rewrite(off, nir_iadd(b, off->ssa, soff));
++            if (nir_intrinsic_has_align_mul(in)) {
++               unsigned mul = MIN2(nir_intrinsic_align_mul(in), 16);
++               nir_intrinsic_set_align(in, mul, nir_intrinsic_align_offset(in) % mul);
++            }
++            break;
++         }
++         default:
++            break;
++         }
++      }
++   }
++   nir_progress(true, impl, nir_metadata_control_flow);
++   t->info.workgroup_size[0] = 64;
++   t->info.shared_size = stride * n;
++   nir_validate_shader(t, "after ds_merge_groups");
++
++   /* one wave now holds several groups: descriptors must still be the same for all of them */
++   nir_divergence_analysis(t);
++   bool ok = true;
++   nir_foreach_block(block, impl) {
++      nir_foreach_instr(instr, block) {
++         if (instr->type == nir_instr_type_tex) {
++            nir_tex_instr *tex = nir_instr_as_tex(instr);
++            for (unsigned i = 0; i < tex->num_srcs; i++) {
++               nir_tex_src_type st = tex->src[i].src_type;
++               if ((st == nir_tex_src_texture_handle || st == nir_tex_src_sampler_handle ||
++                    st == nir_tex_src_texture_offset || st == nir_tex_src_sampler_offset) &&
++                   nir_src_is_divergent(&tex->src[i].src))
++                  ok = false;
++            }
++         }
++         if (instr->type != nir_instr_type_intrinsic)
++            continue;
++         nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++         if ((in->intrinsic == nir_intrinsic_bindless_resource_ir3 || in->intrinsic == nir_intrinsic_load_ubo ||
++              in->intrinsic == nir_intrinsic_load_ssbo || in->intrinsic == nir_intrinsic_ssbo_atomic ||
++              in->intrinsic == nir_intrinsic_ssbo_atomic_swap || in->intrinsic == nir_intrinsic_get_ssbo_size) &&
++             nir_src_is_divergent(&in->src[0]))
++            ok = false;
++         if (in->intrinsic == nir_intrinsic_store_ssbo && nir_src_is_divergent(&in->src[1]))
++            ok = false;
++      }
++   }
++   if (ok)
++      nir_shader_replace(nir, t);
++   else
++      ralloc_free(t);
++   return ok;
++}
+--- a/src/freedreno/vulkan/tu_acceleration_structure.cc
++++ b/src/freedreno/vulkan/tu_acceleration_structure.cc
+@@ -314,6 +314,7 @@
+                          struct tu_saved_compute_state *state)
+ {
+    cmd->state.shaders[MESA_SHADER_COMPUTE] = state->compute_shader;
++   cmd->state.ds_merged = NULL;
+    if (state->compute_shader) {
+       tu_cs_emit_state_ib(&cmd->cs, state->compute_shader->state);
+    }
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -820,6 +820,14 @@
+          (CHIP == A6XX ? TU_CMD_FLAG_WAIT_FOR_IDLE : 0));
+    }
+ 
++   /* DS build: DS_PASSCLEAN=1 writes UCHE back at every switch. Expedition 33 has shader writes with no barrier before
++    * a render pass; the dirty lines later land on memory that was reused. */
++   static const char *passclean = getenv("DS_PASSCLEAN");
++   if (passclean && *passclean == 0x31) {
++      cmd_buffer->state.cache.flush_bits |= TU_CMD_FLAG_CACHE_CLEAN;
++      cmd_buffer->state.cache.pending_flush_bits &= ~TU_CMD_FLAG_CACHE_CLEAN;
++   }
++
+    tu_emit_cache_flush<CHIP>(cmd_buffer);
+ 
+    if (ccu_state != cmd_buffer->state.ccu_state) {
+@@ -5655,6 +5663,7 @@
+       tu_cs_emit_state_ib(&cmd->cs,
+                           pipeline->shaders[MESA_SHADER_COMPUTE]->state);
+       cmd->state.compute_load_state = pipeline->load_state;
++      cmd->state.ds_merged = pipeline->ds_merged;
+       return;
+    }
+ 
+@@ -10103,6 +10112,22 @@
+    info.offsets[0] = base_x;
+    info.offsets[1] = base_y;
+    info.offsets[2] = base_z;
++
++   struct tu_shader *plain = cmd_buffer->state.shaders[MESA_SHADER_COMPUTE];
++   struct tu_shader *merged = cmd_buffer->state.ds_merged;
++   static const char *merge_env = getenv("DS_MERGE");
++   if (merged && CHIP >= A7XX && x >= 16 && y && z &&
++       !base_x && !base_y && !base_z &&
++       !(merge_env && *merge_env == '0')) {
++      info.blocks[0] = x * plain->variant->local_size[0];
++      info.unaligned = true;
++      cmd_buffer->state.shaders[MESA_SHADER_COMPUTE] = merged;
++      tu_cs_emit_state_ib(&cmd_buffer->cs, merged->state);
++      tu_dispatch<CHIP>(cmd_buffer, &info);
++      cmd_buffer->state.shaders[MESA_SHADER_COMPUTE] = plain;
++      tu_cs_emit_state_ib(&cmd_buffer->cs, plain->state);
++      return;
++   }
+    tu_dispatch<CHIP>(cmd_buffer, &info);
+ }
+ TU_GENX(tu_CmdDispatchBase);
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -544,6 +544,7 @@
+    struct tu_draw_state desc_sets;
+    struct tu_draw_state load_state;
+    struct tu_draw_state compute_load_state;
++   struct tu_shader *ds_merged;
+    struct tu_draw_state prim_order_gmem;
+ 
+    struct tu_draw_state vs_params;
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -63,6 +63,8 @@
+ 
+ uint64_t os_page_size = 4096;
+ 
++extern "C" int ds_wsi_linear; /* vk_android.c */
++
+ static bool
+ tu_device_get_build_id(blake3_hasher *ctx)
+ {
+@@ -132,6 +134,11 @@
+    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
+    _mesa_blake3_update(&ctx, &device->compiler_options,
+                        sizeof(device->compiler_options));
++   /* DS build: shaders built under another wave rule must not be reused. */
++   if (const char *dpc = getenv("DS_DPC"))
++      _mesa_blake3_update(&ctx, dpc, strlen(dpc));
++   if (const char *ds_wave = getenv("DS_WAVE"))
++      _mesa_blake3_update(&ctx, ds_wave, strlen(ds_wave));
+    _mesa_blake3_final(&ctx, blake3);
+ 
+    memcpy(uuid, blake3, VK_UUID_SIZE);
+@@ -1754,6 +1761,11 @@
+    case 8: {
+       device->dev_info = info;
+       device->info = &device->dev_info;
++      {
++         /* DS build */
++         const char *lin = getenv("DS_WSI_LINEAR");
++         ds_wsi_linear = lin ? *lin == '1' : fd_dev_gen(&device->dev_id) >= 8;
++      }
+ 
+       device->usable_gmem_size_gmem =
+          fd6_calc_gmem_cache_offsets(&info, device->gmem_size,
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -362,6 +362,15 @@
+    return v && v->const_state->push_consts_type == IR3_PUSH_CONSTS_SHARED_PREAMBLE;
+ }
+ 
++/* DS build: ds_merge.h was measured on gen 7 only, so gen 8 needs DS_MERGE=1 */
++template <chip CHIP>
++static bool
++ds_merge_on()
++{
++   static const char *env = getenv("DS_MERGE");
++   return CHIP == A7XX || (CHIP > A7XX && env && *env == '1');
++}
++
+ template <chip CHIP>
+ void
+ tu6_emit_xs_config(struct tu_crb &crb, struct tu_shader_stages stages)
+@@ -4526,6 +4535,9 @@
+       vk_free2(&dev->vk.alloc, alloc, library->state_data);
+    }
+ 
++   if (pipeline->ds_merged)
++      vk_pipeline_cache_object_unref(&dev->vk, &pipeline->ds_merged->base);
++
+    for (unsigned i = 0; i < ARRAY_SIZE(pipeline->shaders); i++) {
+       if (pipeline->shaders[i])
+          vk_pipeline_cache_object_unref(&dev->vk,
+@@ -5110,6 +5122,41 @@
+ 
+    pipeline->base.shaders[MESA_SHADER_COMPUTE] = shader;
+ 
++   if (ds_merge_on<CHIP>() && !executable_info && !v->local_size_variable &&
++       (v->local_size[0] == 2 || v->local_size[0] == 4 ||
++        v->local_size[0] == 8) &&
++       v->local_size[1] == 1 && v->local_size[2] == 1) {
++      unsigned char merge_key[BLAKE3_KEY_LEN];
++      for (unsigned i = 0; i < BLAKE3_KEY_LEN; i++)
++         merge_key[i] = pipeline_blake3[i] ^ 0x5a;
++      bool hit = false;
++      struct tu_shader *m =
++         tu_pipeline_cache_lookup(cache, merge_key, sizeof(merge_key), &hit);
++      if (!m && !(flags &
++                  VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR)) {
++         struct ir3_shader_key ir3_key = {};
++         nir_shader *nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,
++                                           stage_info, &key, MESA_SHADER_COMPUTE);
++         struct tu_shader_info info = {};
++         tu_lower_nir(dev, nir, &key, &ir3_key, &info);
++         tu_ds_merge_request = true;
++         VkResult r = tu_shader_create(dev, &m, nir, &key, &info, &ir3_key,
++                                       merge_key, sizeof(merge_key), layout,
++                                       false);
++         tu_ds_merge_request = false;
++         if (r != VK_SUCCESS)
++            m = NULL;
++         /* cached even if it was not merged, so the next start knows */
++         if (m)
++            m = tu_pipeline_cache_insert(cache, m);
++      }
++      if (m && m->variant->local_size[0] != 64) {
++         vk_pipeline_cache_object_unref(&dev->vk, &m->base);
++         m = NULL;
++      }
++      pipeline->base.ds_merged = m;
++   }
++
+    ralloc_free(pipeline_mem_ctx);
+ 
+    TU_RMV(compute_pipeline_create, dev, pipeline);
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -217,6 +217,7 @@
+    struct tu_draw_state load_state;
+ 
+    struct tu_shader *shaders[MESA_SHADER_STAGES];
++   struct tu_shader *ds_merged; /* DS build: see ds_merge.h, or NULL */
+ 
+    struct tu_program_state program;
+ 
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "tu_shader.h"
++#include "ds_merge.h"
+ 
+ #include <initializer_list>
+ 
+@@ -3670,6 +3671,8 @@
+       lower_alpha_to_coverage(nir);
+ }
+ 
++thread_local bool tu_ds_merge_request;
++
+ VkResult
+ tu_shader_create(struct tu_device *dev,
+                  struct tu_shader **shader_out,
+@@ -3752,6 +3755,9 @@
+       .nir_options = nir_options,
+    };
+ 
++   if (tu_ds_merge_request)
++      tu_ds_merge_request = ds_merge_groups(nir);
++
+    struct ir3_shader *ir3_shader =
+       ir3_shader_from_nir(dev->compiler, nir, &options);
+ 
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -228,6 +228,8 @@
+              const struct ir3_shader_key *ir3_key,
+              struct tu_shader_info *info);
+ 
++extern thread_local bool tu_ds_merge_request;
++
+ VkResult
+ tu_shader_create(struct tu_device *dev,
+                  struct tu_shader **shader_out,
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -137,6 +137,8 @@
+    return 0;
+ }
+ 
++extern int ds_wsi_linear;
++
+ static VkResult
+ vk_gralloc_to_drm_explicit_layout(
+    struct u_gralloc_buffer_handle *in_hnd,
+@@ -179,6 +181,22 @@
+       VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
+    out->pPlaneLayouts = out_layouts;
+ 
++   /* ds_wsi_linear, plain buffers: the handle's own flags cannot be read on newer allocators */
++   if (ds_wsi_linear && info.num_planes == 1) {
++      static int ds_n;
++      if (ds_n < 12) {
++         const native_handle_t *h = in_hnd->handle;
++         const int *d = h->data + h->numFds;
++         ds_n++;
++         mesa_logi("ds: buffer fmt %d stride %d modifier %llx, handle %d fds %d ints: %x %x %x %x %x %x %x %x",
++                   in_hnd->hal_format, info.strides[0], (unsigned long long)info.modifier, h->numFds, h->numInts,
++                   h->numInts > 0 ? d[0] : 0, h->numInts > 1 ? d[1] : 0, h->numInts > 2 ? d[2] : 0, h->numInts > 3 ? d[3] : 0,
++                   h->numInts > 4 ? d[4] : 0, h->numInts > 5 ? d[5] : 0, h->numInts > 6 ? d[6] : 0, h->numInts > 7 ? d[7] : 0);
++      }
++      if (info.modifier != DRM_FORMAT_MOD_QCOM_COMPRESSED)
++         info.modifier = DRM_FORMAT_MOD_LINEAR;
++   }
++
+    out->drmFormatModifier = info.modifier;
+    out->drmFormatModifierPlaneCount = info.num_planes;
+    for (size_t i = 0; i < info.num_planes; i++) {
+@@ -431,6 +449,9 @@
+    return VK_SUCCESS;
+ }
+ 
++/* DS build: set by the driver when the buffer allocator may compress screen buffers and we cannot ask it (no mapper) */
++int ds_wsi_linear;
++
+ static VkResult
+ setup_gralloc0_usage(VkFormat format, VkImageUsageFlags image_usage,
+                      int *out_gralloc_usage)
+@@ -453,6 +474,10 @@
+    if (!gralloc_usage)
+       return VK_ERROR_FORMAT_NOT_SUPPORTED;
+ 
++   /* CPU access makes the allocator hand out plain, uncompressed buffers */
++   if (ds_wsi_linear)
++      gralloc_usage |= GRALLOC_USAGE_SW_READ_RARELY;
++
+    *out_gralloc_usage = gralloc_usage;
+ 
+    return VK_SUCCESS;
+@@ -658,6 +683,8 @@
+       *grallocProducerUsage |= GRALLOC1_PRODUCER_USAGE_GPU_RENDER_TARGET;
+    if (gralloc_usage & GRALLOC_USAGE_HW_TEXTURE)
+       *grallocConsumerUsage |= GRALLOC1_CONSUMER_USAGE_GPU_TEXTURE;
++   if (gralloc_usage & GRALLOC_USAGE_SW_READ_RARELY)
++      *grallocConsumerUsage |= GRALLOC1_CONSUMER_USAGE_CPU_READ;
+ 
+    /* for front buffer rendering */
+    if (swapchainImageUsage & VK_SWAPCHAIN_IMAGE_USAGE_SHARED_BIT_ANDROID)

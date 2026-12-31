@@ -128,3 +128,8 @@ int main(int argc, char **argv)
     pthread_join(th, NULL);
     return 0;
 }
+
+/* The Android build traces frames (zzz_ds_compat.c); the PC host does not. */
+volatile int hp_trace_on;
+void hp_trace(int kind, uint64_t a, uint64_t b) { (void)kind; (void)a; (void)b; }
+void hp_trace_wait(uint64_t t0, uint64_t rsp) { (void)t0; (void)rsp; }

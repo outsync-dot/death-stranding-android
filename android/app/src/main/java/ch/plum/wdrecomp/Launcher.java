@@ -60,6 +60,7 @@ public class Launcher extends Activity {
     static final String PREF_PRESET = "gfx_preset"; // low | balanced | high
     static final String PREF_FPS = "fps_cap";      // 30 | 60
     static final String PREF_TOUCH = "touch_mode"; // auto | on | off
+    static final String PREF_METER = "fps_meter";  // show the game's real frames per second in the corner
     static final String PREF_FG = "fg_mode";        // lsfg | mako | off
     static final String PREF_FG_PERF = "fg_perf";   // false: Lossless quality model, true: performance model
     static final String PREF_FG_FLOW = "fg_flow";   // flow scale in percent: 100 | 75 | 50
@@ -216,7 +217,7 @@ public class Launcher extends Activity {
 
     /** What runs the game's code with the chosen translator. */
     private int subtitle() {
-        String jit = getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_JIT, "fex");
+        String jit = Game.jit(prefs());
         return "fex".equals(jit) ? R.string.subtitle_fex
                 : "recomp".equals(jit) && RecompImporter.installed(userDir(this)) ? R.string.subtitle_recomp : R.string.subtitle_jit;
     }
@@ -267,13 +268,15 @@ public class Launcher extends Activity {
     private List<Opt> options(int which) {
         SharedPreferences p = prefs();
         List<Opt> l = new ArrayList<>();
-        String jit = p.getString(PREF_JIT, "fex");
+        String jit = Game.jit(p);
         if (which == 0) {
             l.add(choice(R.string.opt_quality, "", p.getString(PREF_PRESET, defaultPreset()), new String[] { "low", "balanced", "high" },
                     strings(R.string.preset_low, R.string.preset_balanced, R.string.preset_high), to(PREF_PRESET)));
             l.add(choice(R.string.opt_res, "", p.getString(PREF_RES, defaultRes()), RES, resNames(), to(PREF_RES)));
             l.add(choice(R.string.opt_fps, getString(R.string.opt_fps_note), String.valueOf(p.getInt(PREF_FPS, defaultFps())), new String[] { "30", "60" },
                     new String[] { "30 FPS", "60 FPS" }, v -> prefs().edit().putInt(PREF_FPS, Integer.parseInt(v)).apply()));
+            l.add(choice(R.string.opt_meter, getString(R.string.opt_meter_note), p.getBoolean(PREF_METER, Game.E33) ? "1" : "0", new String[] { "0", "1" },
+                    strings(R.string.val_off, R.string.val_on), v -> prefs().edit().putBoolean(PREF_METER, "1".equals(v)).apply()));
             boolean four = !"cranelift".equals(jit);
             if (new File(getApplicationInfo().nativeLibraryDir, "libmlr_fsr4lite.so").isFile())    // not in the public APK
                 l.add(choice(R.string.opt_upscaler, getString(four ? R.string.opt_upscaler_note : R.string.opt_upscaler_no), four ? p.getString(PREF_UPSCALER, "fsr2") : "fsr2",
@@ -312,12 +315,12 @@ public class Launcher extends Activity {
                     sets.toArray(new String[0]), names, to(PREF_SAVES)));
         } else {
             boolean have = RecompImporter.installed(userDir(this));
-            if (SteamLogin.owned(this)) l.add(action(R.string.steam_account, getString(R.string.steam_ok), R.string.steam_logout, () -> confirm(R.string.steam_account, R.string.steam_logout, () -> {
+            if (Game.STEAM && SteamLogin.owned(this)) l.add(action(R.string.steam_account, getString(R.string.steam_ok), R.string.steam_logout, () -> confirm(R.string.steam_account, R.string.steam_logout, () -> {
                 prefs().edit().remove(SteamLogin.PREF_OWNER).apply();
                 say(R.string.steam_out);
                 showHome();
             })));
-            else l.add(action(R.string.steam_account, getString(R.string.steam_note), R.string.steam_login_short, this::askSteamLogin));
+            else if (Game.STEAM) l.add(action(R.string.steam_account, getString(R.string.steam_note), R.string.steam_login_short, this::askSteamLogin));
             if (RecompileService.available(this)) {
                 Opt o = action(RecompileService.unfinished(this) && !RecompileService.running ? R.string.btn_recomp_resume : R.string.btn_recomp_here,
                         RecompileService.running ? getString(R.string.recomp_here_busy, RecompileService.percent) : getString(R.string.opt_recomp_note),
@@ -777,7 +780,7 @@ public class Launcher extends Activity {
         LinearLayout h = box(LinearLayout.VERTICAL);
         h.setPadding(px(56), px(40), px(56), px(18));
         h.setClipToPadding(false);
-        h.addView(text("Death Stranding", 44, INK, "sans-serif-light"));
+        h.addView(text(getString(R.string.title), 44, INK, "sans-serif-light"));
         sub = text("", 14, DIM, "sans-serif");
         h.addView(sub, lp(-1, -2, px(8)));
         h.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
@@ -1013,9 +1016,9 @@ public class Launcher extends Activity {
         SharedPreferences p = prefs();
         File dir = gameDir(this);
         boolean ok = GameImporter.installed(dir), have = RecompImporter.installed(userDir(this)), job = RecompileService.running;
-        boolean owned = SteamLogin.owned(this);
+        boolean owned = Game.allowed(this);
         boolean first = owned && ok && !have && !job && !busy && canRecompile();
-        String jit = p.getString(PREF_JIT, "fex");
+        String jit = Game.jit(p);
         sub.setText("fex".equals(jit) && !RecompImporter.installed(userDir(this)) && RecompileService.available(this) ? R.string.subtitle_setup : subtitle());
         version.setText(getString(R.string.version, BuildConfig.VERSION_NAME));
         skip.setVisibility(first ? View.VISIBLE : View.GONE);
@@ -1154,7 +1157,7 @@ public class Launcher extends Activity {
         packSearch.add(GameImporter.HUB_FALLBACK);
         File pack = ok ? null : GameImporter.findPack(packSearch);
         if (pack != null && importer == null) { unpack(pack, pack::delete); return; }
-        say(ok || !SteamLogin.owned(this) ? "" : getString(R.string.status_no_data));
+        say(ok || !Game.allowed(this) ? "" : getString(R.string.status_no_data));
         showHome();
     }
 
@@ -1271,7 +1274,7 @@ public class Launcher extends Activity {
     }
 
     private void startGame() {
-        if (!SteamLogin.owned(this)) { askSteamLogin(); return; }
+        if (!Game.allowed(this)) { askSteamLogin(); return; }
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         Intent i = new Intent(this, WdActivity.class);
         i.putExtra("game_dir", gameDir(this).getAbsolutePath());

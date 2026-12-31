@@ -667,6 +667,15 @@ impl Emit<'_> {
                 self.l(format!("{r} = extractvalue {{ {t}, i1 }} {z}, 0"));
             }
             (Fence, _) => self.l("fence seq_cst".into()),
+            // Only PAUSE makes these. ISB is what rests an ARM core for a moment; YIELD does nothing on phones.
+            (SequencePoint, _) => {
+                let (d, c) = match self.m.target {
+                    Target::Aarch64 => ("declare void @llvm.aarch64.isb(i32)", "call void @llvm.aarch64.isb(i32 15)"),
+                    Target::X86_64 => ("declare void @llvm.x86.sse2.pause()", "call void @llvm.x86.sse2.pause()"),
+                };
+                self.m.decls.insert(d.into());
+                self.l(c.into());
+            }
             (SymbolValue, InstructionData::UnaryGlobalValue { global_value, .. }) => {
                 let GlobalValueData::Symbol { name: ExternalName::User(u), .. } = &f.global_values[global_value] else {
                     return Err("symbol".into());
@@ -728,11 +737,15 @@ impl Emit<'_> {
                     }
                 };
                 let rs = f.dfg.inst_results(i).to_vec();
+                // Results that do not fit x0-x7 and v0-v7 go through memory. LLVM (18 and 21) still turns a last call
+                // whose own few results are in registers into a jump then, and nobody writes that memory.
+                let vecs = f.signature.returns.iter().filter(|p| p.value_type.is_vector()).count();
+                let call = if vecs > 8 || f.signature.returns.len() - vecs > 8 { "notail call" } else { "call" };
                 if rs.is_empty() {
-                    self.l(format!("call {ret} {callee}({}) #0", args.join(", ")));
+                    self.l(format!("{call} {ret} {callee}({}) #0", args.join(", ")));
                 } else {
                     let z = self.t();
-                    self.l(format!("{z} = call {ret} {callee}({}) #0", args.join(", ")));
+                    self.l(format!("{z} = {call} {ret} {callee}({}) #0", args.join(", ")));
                     for (k, &x) in rs.iter().enumerate() {
                         self.l(format!("{} = extractvalue {ret} {z}, {k}", self.v(x)));
                     }

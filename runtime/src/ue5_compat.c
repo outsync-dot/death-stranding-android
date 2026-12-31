@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include "w64.h"
+#include "game_profile.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -360,7 +361,7 @@ static void msvcp_init_cerr(void)
 
 static int32_t g_crt_commode = 0;
 static int32_t g_crt_fmode = 0;
-static char g_crt_acmdln_buf[256] = "\"C:\\Game\\ds.exe\"";
+static char g_crt_acmdln_buf[256] = "\"" W64_GAME_EXE_WIN "\"";
 static char *g_crt_acmdln_ptr = g_crt_acmdln_buf;
 static uint16_t g_crt_wcmdln_buf[256];
 static uint16_t *g_crt_wcmdln_ptr = NULL;
@@ -501,23 +502,34 @@ static void msvcp_yarn_assign_(CPU *c)
  * +0x20 _IGfirst, +0x28 _IPfirst, +0x30 _Gnext,   +0x38 _Pnext,
  * +0x40 _IGnext,  +0x48 _IPnext,  +0x50 _Gcount (int), +0x54 _Pcount (int),
  * +0x58 _IGcount (int*), +0x60 _IPcount (int*), +0x68 _Plocale (locale*) */
-#define SB_IGFIRST 0x20
-#define SB_IPFIRST 0x28
-#define SB_IGNEXT  0x40
-#define SB_IPNEXT  0x48
-#define SB_IGCOUNT 0x58
-#define SB_IPCOUNT 0x60
-#define SB_PLOCALE 0x68
+#if defined(W64_GAME_E33)
+#define SB_K 8          /* MSVCP140 (Visual Studio 2015 and later) has no _Mylock: every field is 8 lower, sizeof == 0x68 */
+#else
+#define SB_K 0
+#endif
+#define SB_GFIRST  (0x10 - SB_K)
+#define SB_PFIRST  (0x18 - SB_K)
+#define SB_IGFIRST (0x20 - SB_K)
+#define SB_IPFIRST (0x28 - SB_K)
+#define SB_GNEXT   (0x30 - SB_K)
+#define SB_PNEXT   (0x38 - SB_K)
+#define SB_IGNEXT  (0x40 - SB_K)
+#define SB_IPNEXT  (0x48 - SB_K)
+#define SB_GCOUNT  (0x50 - SB_K)
+#define SB_PCOUNT  (0x54 - SB_K)
+#define SB_IGCOUNT (0x58 - SB_K)
+#define SB_IPCOUNT (0x60 - SB_K)
+#define SB_PLOCALE (0x68 - SB_K)
 static void sb_init_obj(uint64_t s)
 {
     if (s) {
         wr64(s + 0x08, 0);
-        wr64(s + 0x10, 0); wr64(s + 0x18, 0);
-        wr64(s + SB_IGFIRST, s + 0x10); wr64(s + SB_IPFIRST, s + 0x18);
-        wr64(s + 0x30, 0); wr64(s + 0x38, 0);
-        wr64(s + SB_IGNEXT,  s + 0x30); wr64(s + SB_IPNEXT,  s + 0x38);
-        wr32(s + 0x50, 0); wr32(s + 0x54, 0);
-        wr64(s + SB_IGCOUNT, s + 0x50); wr64(s + SB_IPCOUNT, s + 0x54);
+        wr64(s + SB_GFIRST, 0); wr64(s + SB_PFIRST, 0);
+        wr64(s + SB_IGFIRST, s + SB_GFIRST); wr64(s + SB_IPFIRST, s + SB_PFIRST);
+        wr64(s + SB_GNEXT, 0); wr64(s + SB_PNEXT, 0);
+        wr64(s + SB_IGNEXT,  s + SB_GNEXT); wr64(s + SB_IPNEXT,  s + SB_PNEXT);
+        wr32(s + SB_GCOUNT, 0); wr32(s + SB_PCOUNT, 0);
+        wr64(s + SB_IGCOUNT, s + SB_GCOUNT); wr64(s + SB_IPCOUNT, s + SB_PCOUNT);
         msvcp_init_locale();
         wr64(s + SB_PLOCALE, (uint64_t)(uintptr_t)g_msvcp_locale_obj);
     }
@@ -1790,7 +1802,8 @@ static void u_open_(CPU *c)
     RET((uint32_t)open(p, fl, 0666));
 }
 static void u_close_(CPU *c) { RET((uint32_t)close(AI(0))); }
-static void u_read_(CPU *c) { RET((uint32_t)read(AI(0), AP(1), AU(2))); }
+void w64_arena_writable(void *p, size_t n);     /* k32_sync.c */
+static void u_read_(CPU *c) { w64_arena_writable(AP(1), AU(2)); RET((uint32_t)read(AI(0), AP(1), AU(2))); }
 static void u_write_(CPU *c) { RET((uint32_t)write(AI(0), AP(1), AU(2))); }
 static void u_lseeki64_(CPU *c) { RET((uint64_t)lseek(AI(0), (off_t)(int64_t)A(1), AI(2))); }
 static void u_access_(CPU *c)
@@ -1919,7 +1932,7 @@ static void k32_GetProcessTimes_(CPU *c)
 static void k32_GetProcessHandleCount_(CPU *c) { if (A(1)) wr32(A(1), 64); RET(1); }
 static void k32_QueryFullProcessImageNameW_(CPU *c)
 {
-    static const char *p = "C:\\Game\\re2.exe";
+    static const char *p = W64_GAME_EXE_WIN;
     uint32_t cap = A(3) ? rd32(A(3)) : 0;
     int need = utf8_to_w16(p, NULL, 0);
     if (A(2) && cap >= (uint32_t)need) {

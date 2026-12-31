@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Death Stranding PC</string>
+    <string name="title" translatable="false">Death Stranding</string>
     <string name="subtitle_recomp">PC version, recompiled for ARM64 (AOT)</string>
     <string name="subtitle_setup">PC version, recompiled for ARM64 in step 3</string>
     <string name="subtitle_fex">PC version, running on FEX-Emu</string>
@@ -138,6 +139,9 @@
     <string name="opt_fsr_mode_note">Quality is sharper, Performance is faster. Replaces the choice in the game\'s menu at every start</string>
     <string name="val_ingame">In-game setting</string>
     <string name="opt_upscaler_no">FSR 4 does not work with the Cranelift translator</string>
+    <string name="opt_meter">FPS meter</string>
+    <string name="opt_meter_note">Shows the frames the game really makes, without generated ones</string>
+    <string name="val_on">On</string>
     <string name="opt_clock">Graphics clock</string>
     <string name="opt_clock_note">Full speed is faster but hotter</string>
     <string name="opt_fg_note">Adds in-between frames for smoother motion</string>
@@ -200,4 +204,6 @@
     <string name="steam_timeout">Nobody approved the sign-in. Try again.</string>
     <string name="opt_licenses">Licences</string>
     <string name="opt_licenses_note">The open-source projects in this app</string>
+    <string name="keep_open_channel">Game open</string>
+    <string name="keep_open_text">The game is open. Tap to go back to it.</string>
 </resources>

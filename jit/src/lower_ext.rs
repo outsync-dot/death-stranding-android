@@ -62,7 +62,13 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     }
 
     fn x86_fcmp_cc(pred: u8) -> FloatCC {
-        match pred & 7 {
+        match pred & 15 {
+            8 => FloatCC::UnorderedOrEqual,
+            9 => FloatCC::UnorderedOrLessThan,
+            10 => FloatCC::UnorderedOrLessThanOrEqual,
+            12 => FloatCC::OrderedNotEqual,
+            13 => FloatCC::GreaterThanOrEqual,
+            14 => FloatCC::GreaterThan,
             0 => FloatCC::Equal,
             1 => FloatCC::LessThan,
             2 => FloatCC::LessThanOrEqual,
@@ -77,7 +83,40 @@ impl<'a, 'b> Lowerer<'a, 'b> {
     /// Emit x86 SSE/SSE2 packed `cmpps`/`cmppd` predicate (imm8 & 7) using only universally
     /// lowered Cranelift vector `fcmp` conditions (`Equal`, `LessThan`, `LessThanOrEqual`)
     /// so ARM64 NEON ISLE never hits unimplemented `vec_cmp` rules on `UNORD`/`NLT`/`NLE`/`ORD`.
+    /// VEX adds predicates 8..31 (bit 4 only changes which NaNs signal); SSE code never has them.
     fn emit_x86_vfcmp(&mut self, a: Value, b: Value, pred: u8) -> Value {
+        match pred & 15 {
+            8 => {
+                // EQ_UQ: equal or unordered = !(a < b || b < a)
+                let ne = self.emit_x86_vfcmp(a, b, 12);
+                return self.b.ins().bnot(ne);
+            }
+            9 => {
+                // NGE: !(b <= a)
+                let ge = self.b.ins().fcmp(FloatCC::LessThanOrEqual, b, a);
+                return self.b.ins().bnot(ge);
+            }
+            10 => {
+                // NGT: !(b < a)
+                let gt = self.b.ins().fcmp(FloatCC::LessThan, b, a);
+                return self.b.ins().bnot(gt);
+            }
+            11 | 15 => {
+                // FALSE / TRUE, whatever the operands are
+                let t = self.b.func.dfg.value_type(a).as_int();
+                let lane = self.b.ins().iconst(t.lane_type(), if pred & 15 == 15 { -1 } else { 0 });
+                return self.b.ins().splat(t, lane);
+            }
+            12 => {
+                // NEQ_OQ: a < b || b < a
+                let lt = self.b.ins().fcmp(FloatCC::LessThan, a, b);
+                let gt = self.b.ins().fcmp(FloatCC::LessThan, b, a);
+                return self.b.ins().bor(lt, gt);
+            }
+            13 => return self.b.ins().fcmp(FloatCC::LessThanOrEqual, b, a),
+            14 => return self.b.ins().fcmp(FloatCC::LessThan, b, a),
+            _ => {}
+        }
         match pred & 7 {
             0 => self.b.ins().fcmp(FloatCC::Equal, a, b),
             1 => self.b.ins().fcmp(FloatCC::LessThan, a, b),
@@ -115,6 +154,9 @@ impl<'a, 'b> Lowerer<'a, 'b> {
 
     /// Emit x86 SSE/SSE2 `cmpss/cmpsd` predicate (imm8 & 7), returning all-1s or 0s scalar mask.
     fn emit_x86_fcmp_mask(&mut self, a: Value, b: Value, pred: u8, mask_ty: types::Type) -> Value {
+        if matches!(pred & 15, 11 | 15) {
+            return self.b.ins().iconst(mask_ty, if pred & 15 == 15 { -1 } else { 0 });
+        }
         let cond = self.b.ins().fcmp(Self::x86_fcmp_cc(pred), a, b);
         let all1 = self.b.ins().iconst(mask_ty, -1);
         let zero = self.b.ins().iconst(mask_ty, 0);

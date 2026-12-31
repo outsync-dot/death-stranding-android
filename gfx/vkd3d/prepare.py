@@ -75,6 +75,13 @@ def replace(path, old, new, count=1):
     write(f, t.replace(old, new, count) if count else t.replace(old, new))
 
 
+# The picture goes to the screen with alpha 1: Unreal leaves 0 there, which Android shows as black (HP_OPAQUE, swapchain.c).
+# Not in hp.patch, which holds only .c and .h files.
+if not args.save:
+    replace("libs/vkd3d/shaders/fs_swapchain_fullscreen.frag", "FragColor = textureLod(Tex, vUV, 0.0);",
+        "FragColor = vec4(textureLod(Tex, vUV, 0.0).rgb, 1.0);")
+
+
 H = "include/private/vkd3d_native_sync_handle.h"
 replace(H,
     "typedef struct { int fd; enum vkd3d_native_sync_handle_type type; } vkd3d_native_sync_handle;\n#endif",

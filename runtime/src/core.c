@@ -61,8 +61,8 @@ void w64_backtrace(CPU *c)
             (unsigned long long)c->r9);
     w64_log("  rsi %#llx rdi %#llx", (unsigned long long)c->rsi, (unsigned long long)c->rdi);
     uint64_t base = w64_teb ? rd64((uint64_t)(uintptr_t)w64_teb + TEB_STACK_BASE) : 0;
-    int n = 0;
-    for (uint64_t p = c->rsp; p + 8 <= base && n < 24 && p < c->rsp + 0x8000; p += 8) {
+    int n = 0, max = getenv("W64_BT") ? atoi(getenv("W64_BT")) : 24;     /* W64_BT=<entries> for a longer trace */
+    for (uint64_t p = c->rsp; p + 8 <= base && n < max && p < c->rsp + 0x20000; p += 8) {
         uint64_t v = rd64(p);
         if (w64_module_by_va(v) && v > w64_module_by_va(v)->base + 0x1000) {
             w64_log("  [rsp+%#llx] %#llx", (unsigned long long)(p - c->rsp), (unsigned long long)v);

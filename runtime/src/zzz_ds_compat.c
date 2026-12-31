@@ -553,6 +553,9 @@ static void ds_heap_block_size_(CPU *c)
 static _Atomic int g_tex_pool_mb = 0;    /* 0 = the game's own; live tex=N */
 static uint64_t ds_tex_pool(void)
 {
+#if defined(W64_GAME_E33)
+    return 0;       /* a fixed address in ds.exe */
+#endif
     uint64_t r = rd64(DS_RENDERER);
     return r >= 0x10000 && !(r & 7) ? r + 0x2cd28 : 0;
 }
@@ -719,6 +722,7 @@ extern int w64_main_nice(int nice);
 extern volatile int w64_pin_mode;      /* core.c pinner(): which cores the threads may use (0-3) */
 /* vkd3d swapchain.c: pace (frame spacing with frame generation: 0 none, 1 sleep on the queue thread, 2 own thread),
  * lat (extra frames the game may queue ahead), tl (seconds: what the GPU waits for, [tl] lines) */
+extern int hp_dump_frames; extern const char *hp_dump_dir;      /* live dump=N: the game's own picture, raw, to <user>/dump*.raw (swapchain.c) */
 extern int hp_fg_pace_mode, hp_extra_latency, hp_frame_cut;   /* hp_frame_cut: vkd3d command.c, live cut= */
 
 /* Frame recorder (live tr=1): 0.4 s of what the game sends to the GPU, when it finishes, and who waits. <user>/trace.txt:
@@ -812,6 +816,11 @@ static void *turbo_thread(void *arg)
     int fd = (int)(intptr_t)arg, held = 0, hot = 0, tick = 0;
     long top = kgsl_read("max_gpuclk"), clk0 = kgsl_read("gpuclk");
     w64_log("[turbo] ready: clock %ld of %ld MHz, temperature %ld", clk0 / 1000000, top / 1000000, kgsl_read("temp"));
+    if (clk0 <= 0) {    /* Fold8 (Adreno 840): the clock is not readable, and the hold can freeze it far too low (160 of 1300 MHz) */
+        kgsl_pwrctrl(fd, 1);
+        w64_log("[turbo] the graphics clock cannot be read here: left on automatic");
+        return NULL;
+    }
     for (;; sleep(1), tick++) {
         long temp = kgsl_read("temp");
         if (temp >= TURBO_HOT && !hot) { hot = 1; w64_log("[turbo] GPU at %ld C: clock back to automatic", temp / 1000); }
@@ -966,7 +975,9 @@ static void *ds_live_thread(void *arg)
     for (;;) {
         sleep(2);
         if (drain && !--drain) w64_sem_chain_drain();
+#if !defined(W64_GAME_E33)
         ds_log_jobs();
+#endif
         if (hp_present_count) {
             unsigned long now = hp_present_count();
             if (now != seen || now < 100 || !atomic_load(&g_turbo_fg)) { if (still >= 10 && now != seen) w64_log("[freeze] frames again after %u s", still * 2); seen = now; still = 0; }
@@ -979,15 +990,20 @@ static void *ds_live_thread(void *arg)
         strcpy(last, v);
         const char *p; int census = 0;
         if ((p = strstr(v, "chain="))) { int n = atoi(p + 6); if (n >= 0 && n <= 16) { w64_sem_chain_set(n); drain = n ? 0 : 3; } }
+#if !defined(W64_GAME_E33)
         if ((p = strstr(v, "spin="))) { int n = atoi(p + 5); if (n >= 0 && n <= 1000) *(volatile float *)(uintptr_t)0x147e9dff0ull = (float)n; }
+#endif
         if ((p = strstr(v, "turbo="))) atomic_store(&g_turbo_want, atoi(p + 6) != 0);
+#ifdef W64_FEX
         if ((p = strstr(v, "inline="))) w64_fex_inline_set(atoi(p + 7) != 0);
+#endif
         if ((p = strstr(v, "pace="))) { int n = atoi(p + 5); if (n >= 0 && n <= 2) hp_fg_pace_mode = n; }
         if ((p = strstr(v, "lat="))) { int n = atoi(p + 4); if (n >= 0 && n <= 2) hp_extra_latency = n; }
         if ((p = strstr(v, "core="))) { int n = atoi(p + 5); if (n >= 0 && n <= 3) w64_pin_mode = n; }
         if ((p = strstr(v, "main="))) { int n = atoi(p + 5); if (n >= -20 && n <= 0 && w64_main_nice(n)) w64_log("[live] main thread priority refused"); }
         if ((p = strstr(v, "cut="))) { int n = atoi(p + 4); if (n >= 0 && n <= 64) hp_frame_cut = n; }
         if ((p = strstr(v, "fsr4="))) atomic_store(&g_fsr4_on, atoi(p + 5) != 0);
+        if ((p = strstr(v, "dump="))) { int n = atoi(p + 5); hp_dump_dir = w64_userdir; if (n > 0 && n <= 20) hp_dump_frames = n; }
         if (strstr(v, "freeze=1")) ds_freeze_report();      /* try the freeze report on a running game */
         if ((p = strstr(v, "tex="))) { int n = atoi(p + 4); if (n >= 0 && n <= 8192) atomic_store(&g_tex_pool_mb, n); }
         if ((p = strstr(v, "tr=")) && atoi(p + 3)) tr_run();
@@ -1003,13 +1019,20 @@ static void *ds_live_thread(void *arg)
 
 void w64_game_post_load(void)
 {
+#if !defined(W64_GAME_E33)
     ds_set_worker_spin();
+#endif
 #ifdef __ANDROID__
     { const char *e = getenv("W64_FRAME_CUT"); if (e && *e) hp_frame_cut = atoi(e) < 0 ? 0 : atoi(e); }   /* lists per piece of a frame, 0 = whole frames */
     w64_log("[cut] frames go to the GPU in pieces of %d command lists", hp_frame_cut);
     turbo_setup();
+#if !defined(W64_GAME_E33)
     ds_set_jobs();
+#endif
     { pthread_t th; if (!pthread_create(&th, NULL, ds_live_thread, NULL)) pthread_detach(th); }
+#endif
+#if defined(W64_GAME_E33)
+    return;     /* everything below patches ds.exe */
 #endif
 #ifdef __ANDROID__
     ds_hook_fsr2();

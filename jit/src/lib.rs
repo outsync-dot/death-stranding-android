@@ -81,6 +81,10 @@ impl JitEngine {
 
         let imgs = self.images.read().unwrap();
         let pe = imgs.iter().find(|p| p.contains_code(target))?;
+        if NATIVE_ONLY.load(Ordering::Relaxed) {
+            eprintln!("[aot] stop: 0x{target:x} was not recompiled, and translating while the game runs is turned off");
+            unsafe { libc::abort() };
+        }
         let has_eh = pe.is_eh_entry(target);
 
         let decoded = match decoder::decode_function(pe, target, 0) {
@@ -257,6 +261,14 @@ pub unsafe extern "C" fn w64_jit_init(
 unsafe extern "C" fn native_stop(c: *mut SeCpu, rc: i32) {
     eprintln!("[aot] stop rc={rc} rip=0x{:x} error={}", (*c).rip, (*c).error);
     libc::abort();
+}
+
+static NATIVE_ONLY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Only recompiled code from now on: anything it does not hold stops the game with a message.
+#[no_mangle]
+pub extern "C" fn w64_jit_native_only() {
+    NATIVE_ONLY.store(true, Ordering::Relaxed);
 }
 
 static MAIN_SHA: std::sync::OnceLock<String> = std::sync::OnceLock::new();

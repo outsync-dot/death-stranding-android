@@ -29,15 +29,19 @@ import java.util.zip.InflaterInputStream;
  */
 final class GameImporter {
     /* files that mark a complete install (Death Stranding: ds.exe and its Oodle/Bink DLLs) */
-    static final String MAIN_EXE = "ds.exe";
+    static final String MAIN_EXE = Game.E33 ? "SandFallGOG-Win64-Shipping.exe" : "ds.exe";
+    private static final String[] E33_FILES = { "Sandfall/Binaries/Win64/" + MAIN_EXE,
+            "Sandfall/Content/Paks/global.utoc", "Sandfall/Content/Paks/pakchunk0-Windows.ucas" };
+
+    static File exe(File dir) { return Game.E33 ? new File(dir, E33_FILES[0]) : findChildCI(dir, MAIN_EXE); }
     static final String MAIN_DLL = "oo2core_7_win64.dll";
     static final String MAIN_DAT = "bink2w64.dll";
 
     /** ds.exe of Steam build 13300582, the one version tested (and the one the recompiled code is made from). */
-    static final long TESTED_EXE_SIZE = 86479872L;
+    static final long TESTED_EXE_SIZE = Game.E33 ? 162403328L : 86479872L;
 
     static boolean testedVersion(File dir) {
-        File f = findChildCI(dir, MAIN_EXE);
+        File f = exe(dir);
         return f != null && f.length() == TESTED_EXE_SIZE;
     }
 
@@ -96,6 +100,10 @@ final class GameImporter {
     }
 
     static boolean installed(File dir) {
+        if (Game.E33) {
+            for (String f : E33_FILES) if (!hasRelFileCI(dir, f)) return false;
+            return true;
+        }
         return hasRelFileCI(dir, MAIN_EXE) && hasRelFileCI(dir, MAIN_DLL) && hasRelFileCI(dir, MAIN_DAT);
     }
 

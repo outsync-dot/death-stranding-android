@@ -1,7 +1,7 @@
 //! Clean-room parallel ARM64 AOT cross-compiler for Resident Evil 2 / Biohazard RE:2 (`re2.exe`).
 //!
 //! Maps the user's legally owned Win64 PE32+ `re2.exe` (Steam DX11 non-RT branch) at its exact
-//! runtime base (`0x140000000`), harvests all `.pdata` functions (+ SteamStub 3.1 OEP), compiles
+//! runtime base (`0x140000000`), harvests all `.pdata` functions, compiles
 //! them in parallel across host CPU cores into an ASLR-safe relocatable `aarch64-linux-android`
 //! code bundle (`re2jit-v4-aarch64-aot-c<caps>-t<tso>-<sha16>.bin`) streamed directly to disk
 //! (< 2 GB RAM), and pairs seamlessly with the embedded `re2jit-v4` Cranelift Lazy-JIT fallback
@@ -142,26 +142,7 @@ fn map_pe64(path: &Path, target_base: u64) -> Result<(Vec<u8>, String, u64), Str
         }
     }
 
-    // Transparent SteamStub 3.1 OEP detection (matches runtime/src/modules.c:125-145).
-    let mut entry_va = if entry_rva != 0 { target_base + entry_rva } else { 0 };
-    if entry_rva >= 0xF0 && (entry_rva as usize) < img.len() {
-        let off0 = (entry_rva - 0xF0) as usize;
-        let w0 = rd32(&img, off0);
-        let mut key = w0 ^ 0xC0DE_C0DF;
-        let mut hdr = [0u8; 0xF0];
-        for off in (0..0xF0).step_by(4) {
-            let c = rd32(&img, off0 + off);
-            let d = c ^ key;
-            hdr[off..off + 4].copy_from_slice(&d.to_le_bytes());
-            key = c;
-        }
-        if rd32(&hdr, 0) == 0xC0DE_C0DF && rd32(&hdr, 4) == 0xC0DE_C0DF {
-            let oep_rva = rd32(&hdr, 0x20) as u64;
-            if oep_rva != 0 && (oep_rva as usize) < img.len() {
-                entry_va = target_base + oep_rva;
-            }
-        }
-    }
+    let entry_va = if entry_rva != 0 { target_base + entry_rva } else { 0 };
 
     let hash_slice = match hash_slice_range {
         Some((s, e)) => &img[s..e],

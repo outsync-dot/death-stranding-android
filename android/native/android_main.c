@@ -44,8 +44,14 @@ CPU *w64_cpu(void);
 const char *w64_current_hostfn(void);
 int w64_user32_mode(int i, int *w, int *h);
 
+#ifdef W64_GAME_DS
+int w64_arena_fault(const void *addr, int code);        /* runtime/src/k32_sync.c */
+#endif
 static void on_fault(int sig, siginfo_t *si, void *uc)
 {
+#ifdef W64_GAME_DS
+    if (sig == SIGSEGV && w64_arena_fault(si->si_addr, si->si_code)) return;       /* idle memory that was in the file */
+#endif
     void *hpc = NULL;
     unsigned long long lr = 0, sp = 0;
 #if defined(__aarch64__)
@@ -85,6 +91,32 @@ static void on_fault(int sig, siginfo_t *si, void *uc)
         if (lg) w64_log("[CRASH] lr is JIT code for guest %#llx+%#zx", (unsigned long long)lg, lo);
 #endif
     }
+#if defined(__aarch64__)
+    if (uc) {
+        /* registers, and what on the stack points into a library: the way here when the return address is gone */
+        const mcontext_t *mc = &((ucontext_t *)uc)->uc_mcontext;
+        for (int i = 0; i < 30; i += 6)
+            w64_log("[CRASH] x%-2d %012llx %012llx %012llx %012llx %012llx %012llx", i, (unsigned long long)mc->regs[i], (unsigned long long)mc->regs[i + 1],
+                    (unsigned long long)mc->regs[i + 2], (unsigned long long)mc->regs[i + 3], (unsigned long long)mc->regs[i + 4], (unsigned long long)mc->regs[i + 5]);
+        int fd[2], shown = 0, zero = 0;
+        if (sp && !(sp & 7) && !pipe(fd)) {
+            for (int page = -1; page < 8 && shown < 40; page++) {       /* from 4 KB below: frames that just ended */
+                uint64_t w[512], at = sp + (int64_t)page * 4096;
+                if (write(fd[1], (void *)(uintptr_t)at, sizeof w) != (ssize_t)sizeof w || read(fd[0], w, sizeof w) != (ssize_t)sizeof w) continue;
+                for (int i = 0; i < 512 && shown < 40; i++) {
+                    Dl_info d;
+                    if (!w[i]) { zero++; continue; }
+                    if (w[i] < 0x10000 || !dladdr((void *)(uintptr_t)w[i], &d) || !d.dli_fname) continue;
+                    const char *n = strrchr(d.dli_fname, '/');
+                    w64_log("[CRASH]   sp%+lld: %s+%#llx %s", (long long)(at + i * 8 - sp), n ? n + 1 : d.dli_fname,
+                            (unsigned long long)(w[i] - (uintptr_t)d.dli_fbase), d.dli_sname ? d.dli_sname : "");
+                    shown++;
+                }
+            }
+            w64_log("[CRASH]   (%d empty words on the stack)", zero);
+        }
+    }
+#endif
 #ifdef W64_LAZY_JIT
     { void w64_jit_sync_fault(CPU *c); if (w64_teb) w64_jit_sync_fault(w64_cpu()); }
 #endif
@@ -116,9 +148,28 @@ static void env_from_property_named(const char *name)
 }
 static void env_from_property(void)
 {
+#ifdef W64_GAME_E33
+    env_from_property_named("debug.e33.env");
+    env_from_property_named("debug.e33.env2");
+    setenv("HP_EXE_NAME", "SandFallGOG-Win64-Shipping.exe", 0);   /* vkd3d looks up its per-engine fixes by this name... */
+    setenv("HP_UE", "5.4", 0);          /* ...and version; without them Nanite reads garbage lists and the GPU hangs */
+    setenv("DS_PASSCLEAN", "1", 0); /* our Turnip: write the shader cache back at every render pass switch; without it the scene glows (measured; likely stale data on reused memory) */
+    setenv("VKD3D_CONFIG", "adreno_7xx_extra_compat", 0);   /* also exact small half-floats; tested together with the two above */
+    setenv("HP_FG", "0", 0);            /* no frame generation: its memory is needed for the level */
+    setenv("HP_OPAQUE", "1", 0);         /* its picture has alpha 0: black on Android without this (vkd3d swapchain.c) */
+    setenv("HP_SWAPOUT", "2", 0);       /* idle memory in a file (k32_sync.c) does this better; pushing out private memory every 3 s only makes the game read it back */
+#else
     env_from_property_named("debug.wdrecomp.env");
     env_from_property_named("debug.wdrecomp.env2");
+    setenv("HP_SWAPOUT", "0", 0);       /* vkd3d's own way waits before allocations while memory is short, which is always here; k32_sync.c does it in the background */
+#endif
 }
+
+#ifdef W64_GAME_E33
+#define APP_ID "ch.plum.e33recomp"
+#else
+#define APP_ID "ch.plum.dsrecomp"
+#endif
 
 static int g_rc = -1;
 static void *game_thread(void *arg)
@@ -431,11 +482,43 @@ static void mkdirs(const char *path)
     mkdir(buf, 0777);
 }
 
+#ifdef W64_GAME_E33
+/* Engine switches that save memory. The game removes this file, so it is written
+ * at every start; an Engine.ini whose first line starts with ";keep" is left alone.
+ *  - used upload buffers are freed after 100 MB instead of 1 GB, large uploads get a buffer of their own size
+ *  - the shadow page pool as one texture: vkd3d cannot map tiles to it here and would allocate it twice (512 MB)
+ *  - descriptor heap: 400000 slots instead of 1000000 (about 93000 used)
+ * The last three, only on devices with less than 9 GB of RAM, do cost quality (half the memory for 3D models, virtual textures and Lumen lighting; about 700 MB). */
+static void e33_engine_ini(void)
+{
+    static const char *sub[] = { "C", "Users", "Player", "AppData", "Local", "Sandfall", "Saved", "Config", "Windows" };
+    char p[1400], first[8] = ""; size_t i; FILE *f;
+    snprintf(p, sizeof p, "%s", w64_userdir);
+    for (i = 0; i < sizeof sub / sizeof *sub; i++)
+    { size_t n = strlen(p); snprintf(p + n, sizeof p - n, "/%s", sub[i]); mkdir(p, 0777); }
+    { size_t n = strlen(p); snprintf(p + n, sizeof p - n, "/Engine.ini"); }
+    if ((f = fopen(p, "r"))) { if (!fgets(first, 6, f)) first[0] = 0; fclose(f); if (!strcmp(first, ";keep")) return; }
+    if (!(f = fopen(p, "w"))) return;
+    fputs("[SystemSettings]\n"
+          "d3d12.UploadHeap.BigBlock.MaxAllocationSize=2097152\n"
+          "d3d12.UploadAllocator.PendingDeleteSizeForceFlushInGB=0.1\n"
+          "r.Shadow.Virtual.AllocatePagePoolAsReservedResource=0\n"
+          "D3D12.GlobalResourceDescriptorHeapSize=400000\n"
+          "D3D12.OnlineDescriptorHeapSize=200000\n"
+          "RHI.TransientAllocator.MinimumHeapSize=32\n", f);
+    if ((long long)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) < 9ll << 30)     /* 8 GB devices only */
+        fputs("r.Nanite.Streaming.StreamingPoolSize=256\n"
+              "r.VT.PoolSizeScale=0.5\n"
+              "r.LumenScene.SurfaceCache.AtlasSize=2048\n", f);
+    fclose(f);
+}
+#endif
+
 __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
 {
     env_from_property();
-    snprintf(w64_gamedir, sizeof w64_gamedir, "%s", argc > 1 ? argv[1] : "/sdcard/Android/data/ch.plum.dsrecomp/files/game");
-    snprintf(w64_userdir, sizeof w64_userdir, "%s", argc > 2 ? argv[2] : "/sdcard/Android/data/ch.plum.dsrecomp/files/user");
+    snprintf(w64_gamedir, sizeof w64_gamedir, "%s", argc > 1 ? argv[1] : "/sdcard/Android/data/" APP_ID "/files/game");
+    snprintf(w64_userdir, sizeof w64_userdir, "%s", argc > 2 ? argv[2] : "/sdcard/Android/data/" APP_ID "/files/user");
     mkdir(w64_userdir, 0777);
     setenv("DXVK_STATE_CACHE_PATH", w64_userdir, 0);
     setenv("DXVK_LOG_PATH", w64_userdir, 0);
@@ -464,7 +547,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     setenv("HP_DXVK_NO_INVPOS", "0", 0);
     /* vkd3d: back only 256K slots of a shader-visible CBV/SRV/UAV heap (Death Stranding asks for two 1M-slot heaps,
      * 183 MB of GPU memory each, and uses ~6K); HP_DESC_HEAP_CAP=0 in debug.wdrecomp.env turns it off */
+#ifndef W64_GAME_E33
     setenv("HP_DESC_HEAP_CAP", "262144", 0);
+#endif
     /* Frame generation (vkd3d swapchain.c, libbloodframe.so): the MAKO-FG model (MAKO FG by Eugenio Segala,
      * CC BY-NC 4.0, non-commercial use only) ships in the APK's assets; Bloodframe reads it from a directory,
      * so copy it out to <userdir>/mako-fg. HP_FG=0 in debug.wdrecomp.env turns frame generation off. */
@@ -545,6 +630,9 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char *argv[])
     setenv("W64_LOGFILE", logp, 0);
     if (getenv("W64_TRACE")) w64_trace = atoi(getenv("W64_TRACE"));
     { extern int g_eh_trace; if (getenv("W64_EH_TRACE")) g_eh_trace = 1; }
+#ifdef W64_GAME_E33
+    e33_engine_ini();
+#endif
     if (chdir(w64_gamedir)) {}
 
     /* Load selected Vulkan driver (Auto Adreno-6xx/legacy-7xx Turnip / System / Custom user .zip/.so) BEFORE DXVK init. */
