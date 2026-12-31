@@ -1017,10 +1017,59 @@ static void *ds_live_thread(void *arg)
 }
 #endif
 
+#if !defined(W64_GAME_E33)
+/* W64_DS_DRAW_DIST=30..99 (launcher: Draw distance), percent; unset or 100 = the game's own.
+ * An object with detail levels (LodMeshResource) carries MaxDistance at +0x80, where it stops being drawn, and at +0x88
+ * the array of its models (32 bytes each, start distance at +8). Its MsgInit handler (0x141b1ce60, reached through the type's
+ * handler table in .data) runs once when it is loaded and works out the range of each model from both. Shortening
+ * MaxDistance just before that pulls in the far edge only: which model is used nearer by stays the same, unlike the game's
+ * Model Detail (lod_scale), which scales all of the distances. */
+#define DS_LOD_INIT 0x141b1ce60ull
+static float g_draw_scale = 1.0f;
+static _Atomic unsigned g_dd_cut, g_dd_open, g_dd_last;
+static void ds_lod_init_(CPU *c)
+{
+    uint64_t o = A(0);
+    float *max = (float *)(uintptr_t)(o + 0x80), old = *max;
+    if (old > 0 && old < 1e6f) {
+        int32_t n = *(int32_t *)(uintptr_t)(o + 0x88);
+        uint64_t parts = rd64(o + 0x90);
+        float to = old * g_draw_scale;
+        if (n > 0 && n < 64 && parts) {      /* never below the start of the last model: that would turn its range around */
+            float start = *(float *)(uintptr_t)(parts + (uint64_t)(n - 1) * 32 + 8);
+            if (start > to && start <= old) { to = start; atomic_fetch_add(&g_dd_last, 1); }
+        }
+        *max = to;
+        unsigned k = atomic_fetch_add(&g_dd_cut, 1) + 1;
+        if (k <= 12 || k % 4000 == 0)
+            w64_log("[dist] object %u: %d models, max distance %.0f -> %.0f m (%u without a limit, %u stop at their last model)",
+                    k, n, old, to, atomic_load(&g_dd_open), atomic_load(&g_dd_last));
+    } else atomic_fetch_add(&g_dd_open, 1);
+    uint64_t r = w64_call(c, DS_LOD_INIT, 2, A(0), A(1));
+    RET(r);
+}
+static void ds_set_draw_dist(void)
+{
+    const char *e = getenv("W64_DS_DRAW_DIST");
+    int pc = e && *e ? atoi(e) : 100;
+    if (pc < 30 || pc >= 100) return;
+    static const uint8_t expect[] = { 0x40, 0x55, 0x57, 0x41, 0x56, 0x48, 0x83, 0xec, 0x40 };
+    uint64_t *slot = (uint64_t *)(uintptr_t)0x14488c7a8ull;      /* { MsgInit type, handler } */
+    if (slot[-1] != 0x14486b1c0ull || *slot != DS_LOD_INIT || memcmp((void *)(uintptr_t)DS_LOD_INIT, expect, sizeof expect)) {
+        w64_log("[dist] draw distance: ds.exe layout differs, not changed");
+        return;
+    }
+    g_draw_scale = (float)pc / 100.0f;
+    *slot = w64_hostfn("ds_lod_init", ds_lod_init_);
+    w64_log("[dist] draw distance of objects: %d %%", pc);
+}
+#endif
+
 void w64_game_post_load(void)
 {
 #if !defined(W64_GAME_E33)
     ds_set_worker_spin();
+    ds_set_draw_dist();
 #endif
 #ifdef __ANDROID__
     { const char *e = getenv("W64_FRAME_CUT"); if (e && *e) hp_frame_cut = atoi(e) < 0 ? 0 : atoi(e); }   /* lists per piece of a frame, 0 = whole frames */

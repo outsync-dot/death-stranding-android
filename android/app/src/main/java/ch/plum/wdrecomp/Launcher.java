@@ -68,6 +68,7 @@ public class Launcher extends Activity {
 
     static final String PREF_GPU_FULL = "gpu_full"; // hold the graphics chip at its top clock while the game is on screen
     static final String PREF_FSR_MODE = "fsr_mode"; // "" (what the game's own menu says) | 0 quality | 1 balanced | 2 performance; for FSR 2 and FSR 4
+    static final String PREF_DRAW_DIST = "draw_dist"; // percent of the game's own distance at which objects stop being drawn: 100 | 85 | 75 | 60
     static final String PREF_UPSCALER = "upscaler"; // fsr2 | fsr4 (FSR 4 Lite in place of the game's FSR 2; not with Cranelift)
     static final String PREF_SAVES = "save_set";    // account folder the game keeps its saves in; "1" = made on this device
 
@@ -283,6 +284,9 @@ public class Launcher extends Activity {
                     four ? new String[] { "fsr2", "fsr4" } : new String[] { "fsr2" }, new String[] { "FSR 2", "FSR 4 Lite" }, to(PREF_UPSCALER)));
             l.add(choice(R.string.opt_fsr_mode, getString(R.string.opt_fsr_mode_note), p.getString(PREF_FSR_MODE, ""), new String[] { "", "0", "1", "2" },
                     strings(R.string.val_ingame, R.string.val_quality, R.string.preset_balanced, R.string.val_performance), to(PREF_FSR_MODE)));
+            if (!Game.E33)
+                l.add(choice(R.string.opt_draw, getString(R.string.opt_draw_note), p.getString(PREF_DRAW_DIST, "100"), new String[] { "60", "75", "85", "100" },
+                        new String[] { "60%", "75%", "85%", "100%" }, to(PREF_DRAW_DIST)));
             l.add(choice(R.string.opt_clock, getString(R.string.opt_clock_note), p.getBoolean(PREF_GPU_FULL, true) ? "full" : "auto", new String[] { "auto", "full" },
                     strings(R.string.val_auto, R.string.val_full), v -> prefs().edit().putBoolean(PREF_GPU_FULL, "full".equals(v)).apply()));
         } else if (which == 1) {

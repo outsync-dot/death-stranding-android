@@ -282,11 +282,12 @@ public class WdActivity extends SDLActivity {
                 && "fsr4".equals(prefs.getString(Launcher.PREF_UPSCALER, "fsr2"))) nativeSetenv("W64_FSR4", "1");
         String fsrMode = prefs.getString(Launcher.PREF_FSR_MODE, "");
         if (!fsrMode.isEmpty()) nativeSetenv("W64_FSR_MODE", fsrMode);
+        if (!Game.E33) nativeSetenv("W64_DS_DRAW_DIST", prefs.getString(Launcher.PREF_DRAW_DIST, "100"));
         if (Game.STEAM) nativeSetenv("W64_STEAM_ACCOUNT_ID", Launcher.saveSet(this));
         nativeSetenv("W64_STEAM_OWNED", Game.STEAM && SteamLogin.owned(this) ? "1" : "0");
         android.view.WindowManager.LayoutParams lp = getWindow().getAttributes();
-        /* Most 120 Hz OLED panels reject 30 Hz and fall back to 120 Hz; request 60 Hz (exact 2x divider) for 30 FPS. */
-        lp.preferredRefreshRate = (fpsCap <= 30) ? 60f : (float) fpsCap;
+        /* 120 Hz where the panel has it, for 30 and 60 FPS alike: a frame that is a little late then shows 8 ms later, not 17. */
+        lp.preferredRefreshRate = fpsCap <= 60 && has120() ? 120f : fpsCap <= 30 ? 60f : (float) fpsCap;
         getWindow().setAttributes(lp);
         hideBars();
 
@@ -392,5 +393,12 @@ public class WdActivity extends SDLActivity {
         super.onDestroy();
         /* Clean native process teardown so relaunch never hits SDL single-window state */
         Process.killProcess(Process.myPid());
+    }
+
+    @SuppressWarnings("deprecation")
+    private boolean has120() {
+        for (android.view.Display.Mode m : getWindowManager().getDefaultDisplay().getSupportedModes())
+            if (Math.abs(m.getRefreshRate() - 120f) < 1f) return true;
+        return false;
     }
 }

@@ -648,7 +648,7 @@
  void vkd3d_free_device_memory(struct d3d12_device *device, const struct vkd3d_device_memory_allocation *allocation)
  {
      const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
-@@ -910,6 +996,7 @@
+@@ -910,6 +1008,7 @@
      }
  
      VK_CALL(vkFreeMemory(device->vk_device, allocation->vk_memory, NULL));
@@ -656,7 +656,7 @@
      rebar_budget = !!(device->memory_info.rebar_budget_mask & (1u << allocation->vk_memory_type));
  
      if (rebar_budget || VKD3D_CONFIG_FLAG_IS_SET(LOG_MEMORY_BUDGET))
-@@ -1090,6 +1177,9 @@
+@@ -1090,6 +1189,9 @@
          /* In case we get address binding callbacks, ensure driver knows it's not a sparse bind that happens async. */
          vkd3d_address_binding_tracker_mark_user_thread();
  
@@ -666,7 +666,7 @@
          vr = VK_CALL(vkAllocateMemory(device->vk_device, &allocate_info, NULL, &allocation->vk_memory));
          if (vr == VK_SUCCESS)
              break;
-@@ -1103,6 +1193,7 @@
+@@ -1103,6 +1205,7 @@
  
      if (vr == VK_SUCCESS)
      {
@@ -674,7 +674,7 @@
          vkd3d_queue_timeline_trace_register_instantaneous(&device->queue_timeline_trace,
                  VKD3D_QUEUE_TIMELINE_TRACE_STATE_TYPE_VK_ALLOCATE_MEMORY, allocate_info.allocationSize);
      }
-@@ -1157,6 +1248,7 @@
+@@ -1157,6 +1260,7 @@
  
      allocation->vk_memory_type = allocate_info.memoryTypeIndex;
      allocation->size = size;
@@ -682,7 +682,7 @@
      return S_OK;
  }
  
-@@ -2316,6 +2408,47 @@
+@@ -2316,6 +2420,47 @@
      struct vkd3d_allocate_memory_info alloc_info;
      HRESULT hr;
  
@@ -730,7 +730,7 @@
      memset(&alloc_info, 0, sizeof(alloc_info));
      alloc_info.memory_requirements.memoryTypeBits = ~0u;
      alloc_info.memory_requirements.alignment = info->heap_desc.Alignment;
-@@ -2406,9 +2539,15 @@
+@@ -2406,9 +2551,15 @@
  
      /* Internal buffer allocations should not spuriously fail due to budget.
       * We really want them to be allocated even if we have exceeded budget. */
@@ -1604,7 +1604,7 @@
 +}
 --- a/libs/vkd3d/swapchain.c
 +++ b/libs/vkd3d/swapchain.c
-@@ -23,6 +23,19 @@
+@@ -23,6 +23,24 @@
  #endif
  #include "vkd3d_private.h"
  #include "vkd3d_timestamp_profiler.h"
@@ -1619,12 +1619,25 @@
 +static VkImage hp_fg_src_image;
 +#ifdef __ANDROID__
 +static VkResult hp_defer_join(struct dxgi_vk_swap_chain *chain);
++/* The app's window, gfx/dxvk/hp_wsi.cpp. The counter goes up each time Android takes the window away or gives a new one. */
++uint64_t hp_wsi_surface_gen(void);
++VkResult hp_wsi_create_surface(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkSurfaceKHR *surface);
++PFN_vkGetInstanceProcAddr hp_d3d12_gipa(void);
++void w64_log(const char *fmt, ...);
 +static _Atomic int hp_tl_seconds, hp_tl_stop;
 +#endif
  
  static inline bool vkd3d_swapchain_present_mode_parse(const char *string, VkPresentModeKHR *present_mode)
  {
-@@ -595,6 +608,16 @@
+@@ -267,6 +285,7 @@
+         /* State tracking in present tasks on how to deal with swapchain recreation. */
+         bool force_swapchain_recreation;
+         bool is_surface_lost;
++        uint64_t hp_surface_gen; /* hp: hp_wsi_surface_gen() that vk_surface was made for */
+ 
+         VkPresentModeKHR unlocked_present_mode;
+         VkPresentModeKHR selected_present_mode;
+@@ -595,6 +614,16 @@
  {
      /* Join with waiter thread first to avoid any sync issues. */
      dxgi_vk_swap_chain_cleanup_waiter_thread(chain);
@@ -1641,7 +1654,7 @@
  
      dxgi_vk_swap_chain_cleanup_frame_rate_limiter(chain);
      dxgi_vk_swap_chain_cleanup_low_latency(chain);
-@@ -1082,6 +1105,7 @@
+@@ -1082,6 +1111,7 @@
  
      TRACE("iface %p, SyncInterval %u, PresentFlags #%x, pPresentParameters %p.\n",
              iface, SyncInterval, PresentFlags, pPresentParameters);
@@ -1649,7 +1662,18 @@
      (void)pPresentParameters;
  
      /* Defer this to DXVK DXGI since it checks the HWND directly. */
-@@ -2357,6 +2381,69 @@
+@@ -1487,6 +1517,10 @@
+ 
+     vk_instance = device->vkd3d_instance->vk_instance;
+     vk_physical_device = device->vk_physical_device;
++#ifdef __ANDROID__
++    /* Before the surface: a window that changes in between is then noticed at the first present. */
++    chain->present.hp_surface_gen = hp_wsi_surface_gen();
++#endif
+     vr = IDXGIVkSurfaceFactory_CreateSurface(pFactory, vk_instance, vk_physical_device, &chain->vk_surface);
+ 
+     if (vr < 0)
+@@ -2357,6 +2391,69 @@
      }
  }
  
@@ -1719,7 +1743,7 @@
  static void dxgi_vk_swap_chain_record_render_pass(struct dxgi_vk_swap_chain *chain, VkCommandBuffer vk_cmd, uint32_t swapchain_index)
  {
      const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
-@@ -2376,6 +2463,8 @@
+@@ -2376,6 +2473,8 @@
       * it is valid, but we need to ignore the blit, just clear backbuffer. */
      resource = chain->user.backbuffers[chain->request.user_index];
      blank_present = vkd3d_atomic_uint32_load_explicit(&resource->initial_layout_transition, vkd3d_memory_order_relaxed) != 0;
@@ -1728,7 +1752,7 @@
  
      if (blank_present)
          WARN("Application is presenting user index %u, but it has never been rendered to.\n", chain->request.user_index);
-@@ -2419,6 +2508,22 @@
+@@ -2419,6 +2518,22 @@
      blit_command = !blank_present &&
              viewport.width == (float)chain->present.backbuffer_width &&
              viewport.height == (float)chain->present.backbuffer_height;
@@ -1751,7 +1775,7 @@
  
      memset(&dep_info, 0, sizeof(dep_info));
      dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-@@ -2440,13 +2545,13 @@
+@@ -2440,13 +2555,13 @@
          image_barrier[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
  
          image_barrier[1].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
@@ -1768,7 +1792,7 @@
          image_barrier[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
          image_barrier[1].subresourceRange.levelCount = 1;
          image_barrier[1].subresourceRange.layerCount = 1;
-@@ -2498,11 +2603,13 @@
+@@ -2498,11 +2613,13 @@
          blit.dstOffsets[1].y = (int)chain->present.backbuffer_height;
          blit.dstOffsets[1].z = 1;
  
@@ -1783,7 +1807,7 @@
      }
      else
      {
-@@ -2546,12 +2653,12 @@
+@@ -2546,12 +2663,12 @@
  		image_barrier[0].srcStageMask = VK_PIPELINE_STAGE_2_BLIT_BIT;
          image_barrier[0].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
  
@@ -1798,7 +1822,7 @@
      }
      else
      {
-@@ -2924,6 +3031,164 @@
+@@ -2924,6 +3041,164 @@
      return use_present_timing_target;
  }
  
@@ -1963,7 +1987,7 @@
  static void dxgi_vk_swap_chain_present_iteration(struct dxgi_vk_swap_chain *chain, uint64_t present_count, unsigned int retry_counter)
  {
      const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
-@@ -2951,7 +3216,7 @@
+@@ -2951,7 +3226,7 @@
      VKD3D_DEVICE_REPORT_FAULT_AND_BREADCRUMB_IF(chain->queue->device, vr == VK_ERROR_DEVICE_LOST, vr);
  
      /* Handle any errors and retry as needed. If we cannot make meaningful forward progress, just give up and retry later. */
@@ -1972,7 +1996,7 @@
          chain->present.force_swapchain_recreation = true;
      if (vr < 0)
          dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
-@@ -3067,6 +3332,34 @@
+@@ -3067,6 +3342,34 @@
              vk_prepend_struct(&present_info, &timings_info);
      }
  
@@ -2007,7 +2031,7 @@
      vk_queue = vkd3d_queue_acquire(chain->queue->vkd3d_queue);
      VKD3D_REGION_BEGIN(queue_present);
      vr = VK_CALL(vkQueuePresentKHR(vk_queue, &present_info));
-@@ -3095,7 +3388,7 @@
+@@ -3095,7 +3398,7 @@
              chain->present.present_id_valid ? chain->present.present_id : 0);
  
      /* Handle any errors and retry as needed. If we cannot make meaningful forward progress, just give up and retry later. */
@@ -2016,7 +2040,7 @@
          chain->present.force_swapchain_recreation = true;
      if (vr < 0)
          dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
-@@ -3149,11 +3442,810 @@
+@@ -3149,11 +3452,856 @@
      }
  }
  
@@ -2803,6 +2827,51 @@
 +}
 +#endif
 +
++#ifdef __ANDROID__
++/* hp: Android destroys the window when the player switches apps or the device sleeps, and gives a new one afterwards.
++ * On Win32 a surface lives as long as its window, so upstream keeps the first one and, once that is lost, renders to
++ * nothing for good: black picture, sound goes on. Make a surface for the new window instead. Only on the present task,
++ * after hp_defer_join, so nothing else is using the swapchain. */
++static void hp_follow_window(struct dxgi_vk_swap_chain *chain)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &chain->queue->device->vk_procs;
++    VkInstance vk_instance = chain->queue->device->vkd3d_instance->vk_instance;
++    uint64_t gen = hp_wsi_surface_gen();
++    VkSurfaceKHR surface = VK_NULL_HANDLE;
++    VkBool32 supported = VK_FALSE;
++    VkResult vr;
++
++    if (gen == chain->present.hp_surface_gen)
++        return;
++
++    dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
++    /* Fails while there is no window (app in the background): nothing to show then, try again at the next present. */
++    if ((vr = hp_wsi_create_surface(vk_instance, hp_d3d12_gipa(), &surface)) < 0)
++    {
++        chain->present.is_surface_lost = true;
++        return;
++    }
++    vr = VK_CALL(vkGetPhysicalDeviceSurfaceSupportKHR(chain->queue->device->vk_physical_device,
++            chain->queue->vkd3d_queue->vk_family_index, surface, &supported));
++    if (vr < 0 || !supported)
++    {
++        VK_CALL(vkDestroySurfaceKHR(vk_instance, surface, NULL));
++        chain->present.is_surface_lost = true;
++        return;
++    }
++
++    /* The game's threads ask the surface for its formats under this lock. */
++    pthread_mutex_lock(&chain->properties.lock);
++    VK_CALL(vkDestroySurfaceKHR(vk_instance, chain->vk_surface, NULL));
++    chain->vk_surface = surface;
++    pthread_mutex_unlock(&chain->properties.lock);
++    chain->present.hp_surface_gen = gen;
++    chain->present.is_surface_lost = false;
++    chain->present.force_swapchain_recreation = true;
++    w64_log("[dxgi] new window: D3D12 picture attached to it");
++}
++#endif
++
  static void dxgi_vk_swap_chain_present_callback(void *chain_)
  {
      const struct dxgi_vk_swap_chain_present_request *next_request;
@@ -2820,6 +2889,7 @@
 +            chain->present.force_swapchain_recreation = true;
 +        if (vr < 0)
 +            dxgi_vk_swap_chain_destroy_swapchain_in_present_task(chain);
++        hp_follow_window(chain);
 +        hp_defer_due_ns = 0;
 +        hp_tl_poll(chain);
 +    }
@@ -2827,7 +2897,7 @@
  
      next_present_count = chain->present.present_count + 1;
      next_request = &chain->request_ring[next_present_count % ARRAY_SIZE(chain->request_ring)];
-@@ -3174,9 +4266,15 @@
+@@ -3174,9 +4322,15 @@
      chain->present.present_id_valid = false;
      chain->present.present_target_enabled = false;
  
@@ -2843,7 +2913,7 @@
  
      /* When this is signalled, lets main thread know that it's safe to free user buffers.
       * Signal this just once on the outside since we might have retries, which complicates command buffer recycling. */
-@@ -3642,7 +4740,19 @@
+@@ -3642,7 +4796,19 @@
  
          if (vkd3d_native_sync_handle_is_valid(chain->frame_latency_event))
          {

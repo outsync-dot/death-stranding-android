@@ -135,6 +135,8 @@
     <string name="opt_fps_note">30 FPS runs cooler and saves battery</string>
     <string name="opt_upscaler">Upscaler</string>
     <string name="opt_upscaler_note">Sharpens the picture from a lower resolution</string>
+    <string name="opt_draw">Draw distance</string>
+    <string name="opt_draw_note">How far away objects are still drawn. Nearby models stay the same. Lower is faster</string>
     <string name="opt_fsr_mode">FSR mode</string>
     <string name="opt_fsr_mode_note">Quality is sharper, Performance is faster. Replaces the choice in the game\'s menu at every start</string>
     <string name="val_ingame">In-game setting</string>
