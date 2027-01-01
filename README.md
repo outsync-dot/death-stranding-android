@@ -15,6 +15,10 @@ been tried briefly, with our own driver. Other devices are untested. You need yo
 **Optional driver:** `DS-Turnip-26.3.3-1.zip` in the same release is our own build of Mesa's Turnip for Adreno 740 and 840 (Android 13 or newer).
 In the app, open **Settings > Vulkan driver** and import the file. What it changes: [gfx/turnip](gfx/turnip/README.md).
 
+## Discord
+Questions, setup help and results from other devices: [join the Discord](https://discord.gg/4D2CTU5RT3).
+Please do not post game files or recompiled code there.
+
 ## Report a problem
 Both are under **Settings > Advanced**:
 1. **Check graphics driver** shows whether the game can start on your driver. It needs no game files.
